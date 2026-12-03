@@ -226,6 +226,40 @@ inline Cond cond(const arma::mat& P, const arma::vec& l, const arma::uvec& A, do
   return out;
 }
 
+// The factors of cond() for every mask A of an m-block of one precision P: upper Cholesky
+// factors of P_AA and the part of logZ that does not depend on l. A source block's P is fixed
+// within a move while l changes with the target block, so they are computed once per move.
+struct Factors {
+  std::vector<arma::uvec> A;
+  std::vector<arma::mat> R;
+  std::vector<double> c;
+};
+
+inline Factors factors(const arma::mat& P, int m, double sd_prior) {
+  int nm = 1 << m;
+  Factors F;
+  F.A.resize(nm);
+  F.R.resize(nm);
+  F.c.assign(nm, 0.0);
+  for (int mk = 1; mk < nm; ++mk) {
+    F.A[mk] = mask_idx(mk, m);
+    F.R[mk] = arma::chol(arma::mat(P.submat(F.A[mk], F.A[mk])));
+    F.c[mk] = -(double) F.A[mk].n_elem * std::log(sd_prior) - arma::sum(arma::log(F.R[mk].diag()));
+  }
+  return F;
+}
+
+// cond() for mask mk from precomputed factors
+inline Cond cond(const Factors& F, int mk, const arma::vec& l) {
+  Cond out;
+  if (F.A[mk].n_elem == 0) return out;
+  out.R = F.R[mk];
+  arma::vec y = arma::solve(arma::trimatl(out.R.t()), arma::vec(l.elem(F.A[mk])));
+  out.mu = arma::solve(arma::trimatu(out.R), y);
+  out.logZ = F.c[mk] + 0.5 * arma::dot(y, y);
+  return out;
+}
+
 // (1 - tw) N(mu, P^-1) + tw t_3(mu, P^-1)
 inline double log_mix(const arma::vec& x, const Cond& cd, double tw) {
   int d = x.n_elem;
@@ -272,16 +306,14 @@ struct SourceProp {
   double lse;
 };
 
-inline SourceProp source_prop(const arma::mat& P, const arma::vec& l, int m, int s_out, int p, double lambda,
-                              double sd_prior) {
-  int nm = 1 << m;
+inline SourceProp source_prop(const Factors& F, const arma::vec& l, int s_out, int p, double lambda) {
+  int nm = F.R.size();
   SourceProp sp;
   sp.lp.set_size(nm);
   sp.cd.resize(nm);
   for (int mk = 0; mk < nm; ++mk) {
-    arma::uvec A = mask_idx(mk, m);
-    sp.cd[mk] = cond(P, l, A, sd_prior);
-    sp.lp(mk) = log_supp(s_out + A.n_elem, p, lambda) + sp.cd[mk].logZ;
+    sp.cd[mk] = cond(F, mk, l);
+    sp.lp(mk) = log_supp(s_out + F.A[mk].n_elem, p, lambda) + sp.cd[mk].logZ;
   }
   sp.lse = log_sum_exp(sp.lp);
   sp.lp -= sp.lse;
@@ -393,6 +425,9 @@ inline int factor_move(const Model& M, const Settings& E, std::vector<Study>& st
       }
     }
 
+    std::vector<Factors> F(J);
+    for (int k = 1; k < J; ++k) F[k] = factors(P[k], m, sdp[k]);
+
     // Target mask distribution, optionally corrected by the source mixture normalizers at
     // the working target means
     arma::vec lp0(nm);
@@ -409,7 +444,7 @@ inline int factor_move(const Model& M, const Settings& E, std::vector<Study>& st
         arma::vec u_hat = arma::zeros(m);
         if (A.n_elem) u_hat.elem(A) = cd0[mk].mu;
         for (int k = 1; k < J; ++k) {
-          SourceProp sp = source_prop(P[k], r[k] - G[k] * u_hat, m, s_out[k], p, st[k].lambda, sdp[k]);
+          SourceProp sp = source_prop(F[k], r[k] - G[k] * u_hat, s_out[k], p, st[k].lambda);
           l += -0.5 * arma::dot(u_hat, G[k] * u_hat) + arma::dot(r[k], u_hat) + sp.lse;
         }
       }
@@ -425,14 +460,14 @@ inline int factor_move(const Model& M, const Settings& E, std::vector<Study>& st
     lq_fwd += lp0(new_mask[0]) + log_mix(new_coef[0].elem(A0), cd0[new_mask[0]], E.t_weight);
     lq_rev += lp0(mask[0]) + log_mix(coef[0].elem(A0_old), cd0[mask[0]], E.t_weight);
     for (int k = 1; k < J; ++k) {
-      SourceProp sp = source_prop(P[k], r[k] - G[k] * new_coef[0], m, s_out[k], p, st[k].lambda, sdp[k]);
+      SourceProp sp = source_prop(F[k], r[k] - G[k] * new_coef[0], s_out[k], p, st[k].lambda);
       new_mask[k] = draw_log(sp.lp);
       new_coef[k] = arma::zeros(m);
       arma::uvec A = mask_idx(new_mask[k], m);
       if (A.n_elem) new_coef[k].elem(A) = draw_mix(sp.cd[new_mask[k]], E.t_weight);
       lq_fwd += sp.lp(new_mask[k]) + log_mix(new_coef[k].elem(A), sp.cd[new_mask[k]], E.t_weight);
       // reverse: source densities at the current target block
-      SourceProp sr = source_prop(P[k], r[k] - G[k] * coef[0], m, s_out[k], p, st[k].lambda, sdp[k]);
+      SourceProp sr = source_prop(F[k], r[k] - G[k] * coef[0], s_out[k], p, st[k].lambda);
       arma::uvec A_old = mask_idx(mask[k], m);
       lq_rev += sr.lp(mask[k]) + log_mix(coef[k].elem(A_old), sr.cd[mask[k]], E.t_weight);
     }
@@ -446,7 +481,7 @@ inline int factor_move(const Model& M, const Settings& E, std::vector<Study>& st
       l = r[k] - G[k] * u;
       if (it < n_it - 1) v_star = arma::solve(P[k], l);
     }
-    SourceProp sp = source_prop(P[k], l, m, s_out[k], p, st[k].lambda, sdp[k]);
+    SourceProp sp = source_prop(factors(P[k], m, sdp[k]), l, s_out[k], p, st[k].lambda);
     new_mask[k] = draw_log(sp.lp);
     new_coef[k] = arma::zeros(m);
     arma::uvec A = mask_idx(new_mask[k], m), A_old = mask_idx(mask[k], m);

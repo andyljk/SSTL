@@ -433,11 +433,17 @@ SSTL <- function(X, Y, X_s=list(), Y_s=list(), group_map=NULL,
     # Fixed block selectors: correlation-graph neighbours, 20% uniform and 80% on blocks
     # touching the union of the supports of a starting state
     focus <- function(touch) 0.2 / length(touch) + 0.8 * if (any(touch)) touch / sum(touch) else rep(1 / length(touch), length(touch))
-    R_xx <- stats::cor(do.call(rbind, c(list(X), X_s)))
+    Z <- scale(do.call(rbind, c(list(X), X_s)))
+    R_xx <- crossprod(Z) / (nrow(Z) - 1)
     R_xx[is.na(R_xx)] <- 0 # a constant predictor counts as uncorrelated with every other one
     R_abs <- abs(R_xx)
     diag(R_abs) <- -1
-    nb <- t(apply(R_abs, 1, order, decreasing = TRUE))
+    # nb[i, ]: the (up to) three predictors most correlated with predictor i, ties to the lower index
+    nb <- matrix(0L, p, min(3, p))
+    for (q in seq_len(ncol(nb))) {
+      nb[, q] <- max.col(R_abs, ties.method = "first")
+      R_abs[cbind(seq_len(p), nb[, q])] <- -Inf
+    }
     pairs <- if (!is.null(ext$pairs)) ext$pairs
              else if (relu) unique(t(apply(do.call(rbind, lapply(seq_len(min(2, p - 1)), function(q) cbind(seq_len(p), nb[, q]))),
                                            1, sort)))

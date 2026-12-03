@@ -77,16 +77,25 @@ inline arma::vec get_beta(const arma::vec& w, const arma::vec& a, double tau,
   // beta = tau * H(w) * T(a - threshold), element-wise.
   if (slab_code==1){
     return tau * H_l_cpp(w) % T_relu_cpp(a - threshold);
-  }else if (slab_code==2){
-    return tau * H_c_cpp(w) % T_relu_cpp(a - threshold);
-  }else if (slab_code == 3){
-    arma::vec act = T_ind_cpp(a - threshold);
-    return tau * H_n1_cpp(w) % act;
   }else if (slab_code == 5){
     return tau * H_l_cpp(w) % T_ind_cpp(a - threshold);
-  }else {
-    return tau * H_n2_cpp(w) % T_ind_cpp(a - threshold);
   }
+  // The other slab maps (H_c_cpp, H_n1_cpp, H_n2_cpp, same operations) are evaluated only where
+  // the gate is open; a closed gate gives the signed zero tau * sign(w) * 0.
+  arma::vec act = slab_code == 2 ? T_relu_cpp(a - threshold) : T_ind_cpp(a - threshold);
+  arma::vec beta(w.n_elem);
+  for (arma::uword j = 0; j < w.n_elem; ++j) {
+    double wj = w(j), sj = (wj > 0.0) ? 1.0 : ((wj < 0.0) ? -1.0 : 0.0);
+    if (act(j) == 0.0) {
+      beta(j) = tau * sj * act(j);
+      continue;
+    }
+    double h = slab_code == 2 ? sj * std::exp(0.5 * (wj * wj))
+             : slab_code == 3 ? 2.0 * sj * std::pow(std::expm1(2.0 * (wj * wj)), 0.25)
+             : 2.0 * sj * std::sqrt(std::abs(wj)) * std::exp(0.5 * (wj * wj));
+    beta(j) = tau * h * act(j);
+  }
+  return beta;
 }
 
 inline arma::vec get_beta_group(const arma::vec& w, const arma::vec& a_group,
@@ -103,6 +112,9 @@ inline arma::vec get_beta_group(const arma::vec& w, const arma::vec& a_group,
 // Scalar coefficient: tau_s * H(w_val) * T(a_val - thresh).
 inline double calc_scalar_beta(double w_val, double a_val, double thresh,
                                double tau_s, int slab_code) {
+  // Closed gate: the signed zero tau_s * H(w_val) * 0 without evaluating H (H(w_val) has the
+  // sign of w_val below)
+  if (!(a_val > thresh)) return tau_s * (slab_code == 1 || slab_code == 5 ? w_val : (w_val > 0 ? 1.0 : -1.0)) * 0.0;
   double act, h_w;
   if (slab_code == 1){
     act = (a_val > thresh) ? (a_val - thresh) : 0.0;

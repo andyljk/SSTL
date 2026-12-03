@@ -72,18 +72,31 @@ inline Cond cond_diag(const arma::mat& P, const arma::vec& l, const arma::uvec& 
   return out;
 }
 
+// The factors of cond_diag() for every mask of an m-block (as factors())
+inline Factors factors_diag(const arma::mat& P, int m, const arma::vec& sd) {
+  int nm = 1 << m;
+  Factors F;
+  F.A.resize(nm);
+  F.R.resize(nm);
+  F.c.assign(nm, 0.0);
+  for (int mk = 1; mk < nm; ++mk) {
+    F.A[mk] = mask_idx(mk, m);
+    F.R[mk] = arma::chol(arma::mat(P.submat(F.A[mk], F.A[mk])));
+    F.c[mk] = -arma::sum(arma::log(arma::vec(sd.elem(F.A[mk])))) - arma::sum(arma::log(F.R[mk].diag()));
+  }
+  return F;
+}
+
 // Mask distribution of one source block given the target block (as source_prop): each
 // coordinate is active with prior probability 1 - Phi(psi), log values lon / loff.
-inline SourceProp source_prop_relu(const arma::mat& P, const arma::vec& l, int m, double lon, double loff,
-                                   const arma::vec& sd) {
+inline SourceProp source_prop_relu(const Factors& F, const arma::vec& l, int m, double lon, double loff) {
   int nm = 1 << m;
   SourceProp sp;
   sp.lp.set_size(nm);
   sp.cd.resize(nm);
   for (int mk = 0; mk < nm; ++mk) {
-    arma::uvec A = mask_idx(mk, m);
-    sp.cd[mk] = cond_diag(P, l, A, sd);
-    sp.lp(mk) = A.n_elem * lon + (m - A.n_elem) * loff + sp.cd[mk].logZ;
+    sp.cd[mk] = cond(F, mk, l);
+    sp.lp(mk) = F.A[mk].n_elem * lon + (m - F.A[mk].n_elem) * loff + sp.cd[mk].logZ;
   }
   sp.lse = log_sum_exp(sp.lp);
   sp.lp -= sp.lse;
@@ -171,6 +184,9 @@ inline int factor_move_relu(const Model& M, const Settings& E, std::vector<Study
       }
     }
 
+    std::vector<Factors> F(J);
+    for (int k = 1; k < J; ++k) F[k] = factors_diag(P[k], m, sdw[k]);
+
     // Target mask distribution, optionally corrected by the source mixture normalizers at
     // the working target means
     arma::vec lp0(nm);
@@ -187,7 +203,7 @@ inline int factor_move_relu(const Model& M, const Settings& E, std::vector<Study
         arma::vec u_hat = arma::zeros(m);
         if (A.n_elem) u_hat.elem(A) = cd0[mk].mu;
         for (int k = 1; k < J; ++k) {
-          SourceProp sp = source_prop_relu(P[k], r[k] - G[k] * u_hat, m, lon[k], loff[k], sdw[k]);
+          SourceProp sp = source_prop_relu(F[k], r[k] - G[k] * u_hat, m, lon[k], loff[k]);
           l += -0.5 * arma::dot(u_hat, G[k] * u_hat) + arma::dot(r[k], u_hat) + sp.lse;
         }
       }
@@ -203,14 +219,14 @@ inline int factor_move_relu(const Model& M, const Settings& E, std::vector<Study
     lq_fwd += lp0(new_mask[0]) + log_mix(new_coef[0].elem(A0), cd0[new_mask[0]], E.t_weight);
     lq_rev += lp0(mask[0]) + log_mix(coef[0].elem(A0_old), cd0[mask[0]], E.t_weight);
     for (int k = 1; k < J; ++k) {
-      SourceProp sp = source_prop_relu(P[k], r[k] - G[k] * new_coef[0], m, lon[k], loff[k], sdw[k]);
+      SourceProp sp = source_prop_relu(F[k], r[k] - G[k] * new_coef[0], m, lon[k], loff[k]);
       new_mask[k] = draw_log(sp.lp);
       new_coef[k] = arma::zeros(m);
       arma::uvec A = mask_idx(new_mask[k], m);
       if (A.n_elem) new_coef[k].elem(A) = draw_mix(sp.cd[new_mask[k]], E.t_weight);
       lq_fwd += sp.lp(new_mask[k]) + log_mix(new_coef[k].elem(A), sp.cd[new_mask[k]], E.t_weight);
       // reverse: source densities at the current target block
-      SourceProp sr = source_prop_relu(P[k], r[k] - G[k] * coef[0], m, lon[k], loff[k], sdw[k]);
+      SourceProp sr = source_prop_relu(F[k], r[k] - G[k] * coef[0], m, lon[k], loff[k]);
       arma::uvec A_old = mask_idx(mask[k], m);
       lq_rev += sr.lp(mask[k]) + log_mix(coef[k].elem(A_old), sr.cd[mask[k]], E.t_weight);
     }
@@ -224,7 +240,7 @@ inline int factor_move_relu(const Model& M, const Settings& E, std::vector<Study
       l = r[k] - G[k] * u;
       if (it < n_it - 1) v_star = arma::solve(P[k], l);
     }
-    SourceProp sp = source_prop_relu(P[k], l, m, lon[k], loff[k], sdw[k]);
+    SourceProp sp = source_prop_relu(factors_diag(P[k], m, sdw[k]), l, m, lon[k], loff[k]);
     new_mask[k] = draw_log(sp.lp);
     new_coef[k] = arma::zeros(m);
     arma::uvec A = mask_idx(new_mask[k], m), A_old = mask_idx(mask[k], m);
