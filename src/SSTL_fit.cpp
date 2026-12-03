@@ -131,7 +131,7 @@ struct TOChain {
     int p = this->p();
     return sstl::get_beta(b.subvec(0, p - 1), b.subvec(p, 2 * p - 1), tau(), b(2 * p), lambda, slab);
   }
-  void reset_resid() { resid = Y - b0 - X * beta(); }
+  void reset_resid() { resid = Y - b0 - sstl::xb_sparse(X, beta()); }
 
   // Adaptive states for the current blocks (N(0, 1) latent priors), kept while the block sizes stay the same.
   void prepare_agess() {
@@ -355,10 +355,10 @@ struct TLChain {
 
   void reset_resid() {
     beta_T = coef(bt, lambda_T, std::abs(xi));
-    resid_T = Y_T - b0_T - X_T * beta_T;
+    resid_T = Y_T - b0_T - sstl::xb_sparse(X_T, beta_T);
     resid_S.resize(S());
     for (int s = 0; s < S(); ++s) {
-      resid_S[s] = Y_s[s] - b0_s(s) - X_s[s] * (beta_T + coef(bs.col(s), lambda_s(s), std::abs(xi_s(s))));
+      resid_S[s] = Y_s[s] - b0_s(s) - sstl::xb_sparse(X_s[s], beta_T + coef(bs.col(s), lambda_s(s), std::abs(xi_s(s))));
     }
   }
 
@@ -424,7 +424,7 @@ struct TLChain {
     std::vector<vec> Y_s_scale(S);
     if (!stable_scale) {
       for (int s = 0; s < S; ++s) {
-        Y_s_scale[s] = Y_s[s] - b0_s(s) - X_s[s] * coef(bs.col(s), lambda_s(s), std::abs(xi_s(s)));
+        Y_s_scale[s] = Y_s[s] - b0_s(s) - sstl::xb_sparse(X_s[s], coef(bs.col(s), lambda_s(s), std::abs(xi_s(s))));
       }
     }
     double sd_0 = grouped ? 2.0 : xi_prior;
@@ -464,7 +464,7 @@ struct TLChain {
 
     if (ext.on && slab <= 2) xi_s = sstl::ext::scale_sources_stable(*this, 0.2, ll_S);
     else {
-      for (int s = 0; s < S; ++s) Y_s_scale[s] = Y_s[s] - b0_s(s) - X_s[s] * beta_T;
+      for (int s = 0; s < S; ++s) Y_s_scale[s] = Y_s[s] - b0_s(s) - sstl::xb_sparse(X_s[s], beta_T);
       xi_s = sstl::update_source_scales(xi_s, 0.2, Y_s_scale, resid_S, ll_S);
     }
     if (has_sigma() && !fix_sigma) {

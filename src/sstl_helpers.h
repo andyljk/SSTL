@@ -283,7 +283,7 @@ inline double log_lik_aft(const arma::vec& resid, const arma::vec& Y, const arma
     for(int i = 0; i < n; ++i) {
       double zi = r_ptr[i] * inv_sd;
       double ci = c_ptr[i];
-      ll += ci * (zi - log_sd) - (1.0 + ci) * std::log1p(std::exp(zi));
+      ll += ci * (zi - log_sd) - (1.0 + ci) * (std::max(zi, 0.0) + std::log1p(std::exp(-std::abs(zi)))); // log(1 + e^z)
     }
 
   } else if (fam_code == 3) { // --- Log-Normal (Gaussian Errors) ---
@@ -298,6 +298,12 @@ inline double log_lik_aft(const arma::vec& resid, const arma::vec& Y, const arma
   }
 
   return ll;
+}
+
+// X * beta from the columns with nonzero beta only (the coefficients are sparse)
+inline arma::vec xb_sparse(const arma::mat& X, const arma::vec& beta) {
+  arma::uvec nz = arma::find(beta);
+  return X.cols(nz) * beta.elem(nz);
 }
 
 // Non-owning views of the double matrices / vectors in an R list, so per-call
