@@ -54,7 +54,9 @@
 #'   elliptical slice sampling (Marco and Tokdar, arXiv:2605.21659). NULL
 #'   (default) selects 'ESS' for non-grouped models, where the extended moves
 #'   of ess_ext are then on by default, and 'AGESS' for grouped models. Plain
-#'   ESS is sampler = 'ESS' with ess_ext = FALSE. Draws identical to SSTL
+#'   ESS is sampler = 'ESS' with ess_ext = FALSE. sampler = 'AGESS' with
+#'   ess_ext = TRUE (non-grouped models) adds the extended moves to the AGESS
+#'   sweep (see Details). Draws identical to SSTL
 #'   1.4.0 (ESS or AGESS) also need sigma2_prior = c(0, 0) for families with an
 #'   outcome scale and, for target-only models, tau_prior = 'lognormal'.
 #' @param ... Additional sampler arguments:
@@ -92,10 +94,10 @@
 #'       restores the update of SSTL 1.4.0 and earlier, whose implied prior is
 #'       p(sigma) proportional to 1 / sigma. Negative-binomial shape, gamma shape
 #'       and beta precision keep their own priors (see Details).}
-#'     \item{ess_ext}{Non-grouped models with sampler = 'ESS' and at least two
-#'       predictors: TRUE (the default there), FALSE for plain ESS, or a named
-#'       list of settings for the extended ESS sampler, which then runs in EB and
-#'       the main MCMC (see Details).}
+#'     \item{ess_ext}{Non-grouped models with at least two predictors: TRUE,
+#'       FALSE, or a named list of settings for the extended sampler, which then
+#'       runs in EB and the main MCMC (see Details). The default is TRUE with
+#'       sampler = 'ESS' and FALSE with sampler = 'AGESS'.}
 #'   }
 #'   For 'Gaussian', 'Student-t', 'Quantile' and the AFT families the outcome
 #'   scale is the standard deviation or scale sigma; for 'Negative-binomial' and 'Gamma' it is the shape, and for
@@ -138,6 +140,12 @@
 #'   intercepts fixed; the ESS sweep updates them as in plain ESS and AGESS
 #'   (an elliptical slice step under their N(0, 2^2) prior). With EB = TRUE the
 #'   extension also runs during EB, whose threshold updates are unchanged.
+#'
+#'   With sampler = 'AGESS' and ess_ext = TRUE, the AGESS sweep takes the place
+#'   of the ESS sweep; the extended moves are unchanged, and the joint threshold
+#'   update in GHF's H step stays an ESS update. The source sweep is then
+#'   AGESS's, so direct_inactive (FALSE there) and outer_ess = FALSE are not
+#'   available.
 #'
 #'   With a hard-indicator slab ('nlp', 'nlp2', 'guassian') the defaults are
 #'   factor_reps = 4, source_pair_reps = 0, exchange_reps = 0 and
@@ -384,7 +392,7 @@ SSTL <- function(X, Y, X_s=list(), Y_s=list(), group_map=NULL,
     } else draw_init_to(opts, sd0)
   }
 
-  # ---- extended ESS sampler: on by default for non-grouped models with the ESS sweep
+  # ---- extended sampler: on by default for non-grouped models with the ESS sweep; with AGESS on request
   ext <- opts$ess_ext
   if (is.null(ext)) ext <- sampler == "ESS" && !grouped && p >= 2
   if (isTRUE(ext)) ext <- list()
@@ -393,9 +401,7 @@ SSTL <- function(X, Y, X_s=list(), Y_s=list(), group_map=NULL,
     if (!is.list(ext) || (length(ext) && (is.null(names(ext)) || any(names(ext) == "")))) {
       stop("ess_ext must be TRUE, FALSE or a named list.")
     }
-    if (sampler != "ESS" || grouped || p < 2) {
-      stop("ess_ext requires sampler = 'ESS', a non-grouped model and at least two predictors.")
-    }
+    if (grouped || p < 2) stop("ess_ext requires a non-grouped model and at least two predictors.")
     st0 <- if (EB) eb$init else init # the state the first stage starts from
     if (any(!is.finite(c(lambda, lambda_s)) | c(lambda, lambda_s) <= 0) || mcmc$S.max < 1 || (EB && eb$S.max < 1)) {
       stop("ess_ext requires finite positive lambda and lambda_s, and S.max of at least 1.")
@@ -408,7 +414,7 @@ SSTL <- function(X, Y, X_s=list(), Y_s=list(), group_map=NULL,
       stop("ess_ext requires the default sd.0 (standard normal latent priors); use ess_ext = FALSE for other values.")
     }
     relu <- slab_code %in% 1:2
-    defaults <- list(direct_inactive = TRUE, factor_reps = if (relu) 6 else 4, pair_prob = 0.8, quad_prob = 0,
+    defaults <- list(direct_inactive = sampler == "ESS", factor_reps = if (relu) 6 else 4, pair_prob = 0.8, quad_prob = 0,
                      source_pair_reps = if (relu) 1 else 0, exchange_reps = if (relu) 12 else 0, asis = TRUE,
                      ghf_prob = 0.1, t_weight = 0.2, working_sd = if (relu) 2 else 3,
                      irls_iter = 3, mask_correction = TRUE, outer_ess = TRUE,
@@ -429,6 +435,10 @@ SSTL <- function(X, Y, X_s=list(), Y_s=list(), group_map=NULL,
       if (length(ext[[nm]]) != 1 || !is.finite(ext[[nm]]) || ext[[nm]] < 0 || ext[[nm]] > 1) {
         stop("ess_ext$", nm, " must be a probability.")
       }
+    }
+    if (sampler == "AGESS" && (ext$direct_inactive || !ext$outer_ess)) {
+      stop("With sampler = 'AGESS' the AGESS sweep replaces the ESS sweep; ess_ext$direct_inactive = TRUE and ",
+           "ess_ext$outer_ess = FALSE need sampler = 'ESS'.")
     }
     if (length(ext$working_sd) != 1 || !is.finite(ext$working_sd) || ext$working_sd <= 0) stop("ess_ext$working_sd must be positive.")
     if (ext$irls_iter < 1) stop("ess_ext$irls_iter must be at least 1.")

@@ -11,6 +11,8 @@
 // conditional (update_sources_direct). Every move leaves the SSTL posterior invariant.
 // The ReLU-gate slabs ('exp', 'poly') use the kernels of sstl_relu.h instead, and both
 // gate types can add signed pair exchanges.
+// With sampler = "AGESS" the chain's AGESS sweep replaces the ESS sweep; the moves here,
+// including the ESS update in GHF's H step, are unchanged.
 #include "sstl_helpers.h"
 #include <algorithm>
 

@@ -96,7 +96,9 @@ if 0, run quietly.}
 elliptical slice sampling (Marco and Tokdar, arXiv:2605.21659). NULL
 (default) selects 'ESS' for non-grouped models, where the extended moves
 of ess_ext are then on by default, and 'AGESS' for grouped models. Plain
-ESS is sampler = 'ESS' with ess_ext = FALSE. Draws identical to SSTL
+ESS is sampler = 'ESS' with ess_ext = FALSE. sampler = 'AGESS' with
+ess_ext = TRUE (non-grouped models) adds the extended moves to the AGESS
+sweep (see Details). Draws identical to SSTL
 1.4.0 (ESS or AGESS) also need sigma2_prior = c(0, 0) for families with an
 outcome scale and, for target-only models, tau_prior = 'lognormal'.}
 
@@ -135,10 +137,10 @@ with the prior in its ratio. It also applies to the EB stage. c(0, 0)
 restores the update of SSTL 1.4.0 and earlier, whose implied prior is
 p(sigma) proportional to 1 / sigma. Negative-binomial shape, gamma shape
 and beta precision keep their own priors (see Details).}
-\item{ess_ext}{Non-grouped models with sampler = 'ESS' and at least two
-predictors: TRUE (the default there), FALSE for plain ESS, or a named
-list of settings for the extended ESS sampler, which then runs in EB and
-the main MCMC (see Details).}
+\item{ess_ext}{Non-grouped models with at least two predictors: TRUE,
+FALSE, or a named list of settings for the extended sampler, which then
+runs in EB and the main MCMC (see Details). The default is TRUE with
+sampler = 'ESS' and FALSE with sampler = 'AGESS'.}
 }
 For 'Gaussian', 'Student-t', 'Quantile' and the AFT families the outcome
 scale is the standard deviation or scale sigma; for 'Negative-binomial' and 'Gamma' it is the shape, and for
@@ -196,6 +198,12 @@ their own updates. The added moves, GHF included, hold the
 intercepts fixed; the ESS sweep updates them as in plain ESS and AGESS
 (an elliptical slice step under their N(0, 2^2) prior). With EB = TRUE the
 extension also runs during EB, whose threshold updates are unchanged.
+
+With sampler = 'AGESS' and ess_ext = TRUE, the AGESS sweep takes the place
+of the ESS sweep; the extended moves are unchanged, and the joint threshold
+update in GHF's H step stays an ESS update. The source sweep is then
+AGESS's, so direct_inactive (FALSE there) and outer_ess = FALSE are not
+available.
 
 With a hard-indicator slab ('nlp', 'nlp2', 'guassian') the defaults are
 factor_reps = 4, source_pair_reps = 0, exchange_reps = 0 and

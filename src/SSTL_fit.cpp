@@ -16,7 +16,8 @@ using namespace arma;
 // runs the same chains in blocks. The latent coefficient blocks are updated by
 // AGESS (sstl_agess.h) or, with sampler = "ESS", by ESS, to which the extended
 // moves of sstl_ext.h and sstl_relu.h are added for non-grouped models unless
-// ess_ext = FALSE.
+// ess_ext = FALSE. With sampler = "AGESS" and ess_ext the same moves follow the
+// AGESS sweep; GHF's H step stays an ESS update.
 
 namespace {
 
