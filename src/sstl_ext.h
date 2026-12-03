@@ -1,6 +1,6 @@
 #pragma once
 // Extension of the ESS sweep for non-grouped models (transfer, and target-only without the
-// source parts) with hard-indicator slabs ('nlp', 'nlp2', 'guassian'). Added to the original sweep:
+// source parts) with hard-indicator slabs ('nlp', 'nlp2', 'gaussian'). Added to the original sweep:
 //   * joint target/source factor support proposals on blocks of 1, 2 or 4
 //     coordinates, and source-only pair proposals (collapsed MH moves);
 //   * interweaving of the slab scales with the active coefficients held fixed;
@@ -8,7 +8,7 @@
 //     one joint ESS update of all thresholds (H), and a prior refresh of the full
 //     coefficient state when every support is empty (F).
 // The source sweep can also draw inactive source weights directly from their N(0, 1)
-// conditional (update_sources_direct). Every move leaves the SSTL posterior invariant.
+// conditional (direct_inactive in update_sources, sstl_ess.h). Every move leaves the SSTL posterior invariant.
 // The ReLU-gate slabs ('exp', 'poly') use the kernels of sstl_relu.h instead, and both
 // gate types can add signed pair exchanges.
 // With sampler = "AGESS" the chain's AGESS sweep replaces the ESS sweep; the moves here,
@@ -38,8 +38,7 @@ struct Settings {
 };
 
 // One study: the target (index 0) or a source. b points at its latent vector (w, a, a0).
-// Slab scale tau = |xi| with xi ~ N(0, s_tau^2) (half-normal), or with log_tau (target-only
-// models with the SSTL <= 1.4.0 prior) tau = exp(xi) with xi ~ N(0, s_tau^2).
+// Slab scale tau = |xi| with xi ~ N(0, s_tau^2) (half-normal).
 struct Study {
   const arma::mat* X;
   const arma::vec* Y;
@@ -48,8 +47,7 @@ struct Study {
   double* b;
   double* xi;
   arma::vec* resid;
-  bool log_tau = false;
-  double tau() const { return log_tau ? std::exp(*xi) : std::abs(*xi); }
+  double tau() const { return std::abs(*xi); }
 };
 
 struct Model {
@@ -496,8 +494,8 @@ inline int factor_move(const Model& M, const Settings& E, std::vector<Study>& st
 }
 
 // Slab-scale interweaving: slice update of eta = log tau given the active coefficients
-// beta_A, which stay fixed; active weights are rebuilt and (tau = |xi|) the sign of xi redrawn.
-// The prior of eta is that of log |xi| (xi ~ N(0, s_tau^2)), or N(0, s_tau^2) when tau = exp(xi).
+// beta_A, which stay fixed; active weights are rebuilt and the sign of xi (tau = |xi|) redrawn.
+// The prior of eta is that of log |xi| (xi ~ N(0, s_tau^2)).
 inline void asis(const Model& M, Study& st) {
   int p = M.p;
   double* b = st.b;
@@ -516,7 +514,7 @@ inline void asis(const Model& M, Study& st) {
   }
   auto logf = [&](double eta) {
     double t = std::exp(eta);
-    double out = st.log_tau ? -eta * eta / (2.0 * st.s_tau * st.s_tau) : eta - t * t / (2.0 * st.s_tau * st.s_tau);
+    double out = eta - t * t / (2.0 * st.s_tau * st.s_tau);
     for (double bb : beta) out += log_slab(bb, t, M.slab);
     return out;
   };
@@ -536,8 +534,7 @@ inline void asis(const Model& M, Study& st) {
   }
   double t_new = std::exp(eta_new);
   for (size_t q = 0; q < A.size(); ++q) b[A[q]] = H_inv(beta[q] / t_new, M.slab);
-  if (st.log_tau) *st.xi = eta_new;
-  else *st.xi = (R::runif(0.0, 1.0) < 0.5 ? 1.0 : -1.0) * t_new;
+  *st.xi = (R::runif(0.0, 1.0) < 0.5 ? 1.0 : -1.0) * t_new;
 }
 
 // Log likelihood used by the H step of GHF. With E.collapse (Gaussian, sigma^2 ~ IG(a, c)
@@ -614,91 +611,6 @@ inline void ghf(const Model& M, Settings& E, std::vector<Study>& st) {
     for (int i = 0; i < p; ++i) st[j].b[i] = R::rnorm(0.0, 1.0);
     *st[j].xi = R::rnorm(0.0, st[j].s_tau);
     gate_refresh(st[j].b, std::vector<char>(p, 0), p, st[j].lambda);
-  }
-}
-
-// Source sweep of update_source_joint_general / update_source_joint_aft (one-dimensional ESS
-// on each latent coordinate of each source in turn), except that a weight whose gate is
-// inactive leaves the likelihood unchanged and is drawn from its N(0, 1) conditional.
-// ll_S(s, resid) is source s's log likelihood. Kept separate so that the original sweeps
-// compile, and run, exactly as before.
-template <class LLS>
-void update_sources_direct(arma::mat& bs_c, std::vector<arma::vec>& resid_S, const std::vector<arma::mat>& X_s,
-                           const arma::vec& lambda_S, const arma::vec& tau_S, int S_max, int slab_code, LLS& ll_S,
-                           arma::vec& N_s) {
-  int p = (bs_c.n_rows - 1) / 2, S = bs_c.n_cols, n_params = bs_c.n_rows;
-  N_s.zeros(n_params);
-  arma::vec resid_prop;
-  for (int s = 0; s < S; s++) {
-    arma::vec& resid = resid_S[s];
-    const arma::mat& X = X_s[s];
-    double tau_s = tau_S(s), lambda_s = lambda_S(s);
-    double ll_curr = ll_S(s, resid);
-    double threshold = threshold_from_a0(bs_c(2 * p, s), lambda_s);
-
-    for (int j = 0; j < n_params; j++) {
-      bool is_a0 = (j == 2 * p);
-      int k = j % p;
-      if (j < p && !(bs_c(k + p, s) > threshold)) {
-        bs_c(j, s) = R::rnorm(0, 1);
-        N_s(j) += 1;
-        continue;
-      }
-
-      double f_curr = bs_c(j, s);
-      double nu = R::rnorm(0, 1);
-      double log_y_threshold = ll_curr + std::log(R::runif(0, 1));
-      double theta = R::runif(0, 2 * M_PI);
-      double theta_min = theta - 2 * M_PI;
-      double theta_max = theta;
-      int n_s = 0;
-
-      double beta_old = 0.0;
-      arma::vec a_s, bias_old, bias_prop, delta, tau_h;
-      arma::uvec nz;
-      if (is_a0) {
-        arma::vec w_s = bs_c.col(s).subvec(0, p - 1);
-        a_s = bs_c.col(s).subvec(p, 2 * p - 1);
-        bias_old = get_beta(w_s, a_s, tau_s, f_curr, lambda_s, slab_code);
-        tau_h = tau_s * slab_weight_vec(w_s, slab_code);
-        bias_prop.set_size(p);
-      } else {
-        beta_old = calc_scalar_beta(bs_c(k, s), bs_c(k + p, s), threshold, tau_s, slab_code);
-      }
-
-      while (n_s < S_max) {
-        n_s++;
-        double f_prop = f_curr * std::cos(theta) + nu * std::sin(theta);
-        bool changed;
-        if (is_a0) {
-          double threshold_prop = threshold_from_a0(f_prop, lambda_s);
-          for (int i = 0; i < p; i++) bias_prop(i) = tau_h(i) * activation_scalar(a_s(i), threshold_prop, slab_code);
-          delta = bias_prop - bias_old;
-          nz = arma::find(delta != 0.0);
-          changed = nz.n_elem > 0;
-          if (changed) resid_prop = resid - X.cols(nz) * delta.elem(nz);
-        } else {
-          double beta_new = (j < p) ? calc_scalar_beta(f_prop, bs_c(k + p, s), threshold, tau_s, slab_code)
-                                    : calc_scalar_beta(bs_c(k, s), f_prop, threshold, tau_s, slab_code);
-          double d_val = beta_new - beta_old;
-          changed = (d_val != 0.0);
-          if (changed) resid_prop = resid - X.col(k) * d_val;
-        }
-        double ll_prop = changed ? ll_S(s, resid_prop) : ll_curr;
-        if (!changed || ll_prop > log_y_threshold) {
-          bs_c(j, s) = f_prop;
-          if (changed) {
-            resid.swap(resid_prop);
-            ll_curr = ll_prop;
-          }
-          break;
-        }
-        if (theta < 0) theta_min = theta;
-        else theta_max = theta;
-        theta = R::runif(theta_min, theta_max);
-      }
-      N_s(j) += n_s;
-    }
   }
 }
 
@@ -790,13 +702,13 @@ void sweep(Chain& ch, Settings& E) {
 }
 
 // The added transitions after the ESS sweep of a TOChain: the same moves on the target alone,
-// with the target-only slab-scale prior (half-normal, or log-normal with sd 2 on the log scale)
+// with the target-only slab-scale prior
 template <class Chain>
 void sweep_to(Chain& ch, Settings& E) {
   Model M{ch.fam.code, ch.slab, ch.fam.aft, ch.fam.df, ch.p(), ch.S_max};
   std::vector<Study> st(1);
-  st[0] = Study{&ch.X, &ch.Y, ch.fam.aft ? &ch.C : nullptr, ch.sd_y, ch.lambda, ch.log_tau ? 2.0 : ch.xi_prior,
-                ch.b.memptr(), &ch.xi, &ch.resid, ch.log_tau};
+  st[0] = Study{&ch.X, &ch.Y, ch.fam.aft ? &ch.C : nullptr, ch.sd_y, ch.lambda, ch.xi_prior,
+                ch.b.memptr(), &ch.xi, &ch.resid};
   bool ran_ghf = moves(M, E, st, [&] { ch.reset_resid(); });
   if (ran_ghf && E.collapse) {
     ch.sd_y = std::sqrt(1.0 / R::rgamma(E.ig_a + 0.5 * ch.resid.n_elem,

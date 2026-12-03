@@ -175,8 +175,8 @@ int agess_block(double* f, const int* co, Adapt& A, const AgessStep& it, int S_m
 }
 
 // AGESS counterpart of the target block updates: blocks (w_j..., a_j...) for each block of columns in id,
-// then a0. Used by transfer models (update_target_aft/general; the likelihood is the target's plus every
-// source's, since beta_T enters all of them) and by target-only models (update_blocks_aft/general, no
+// then a0. Used by transfer models (update_target; the likelihood is the target's plus every
+// source's, since beta_T enters all of them) and by target-only models (update_blocks, no
 // sources). sd holds the prior sd of every latent coordinate. ll_T(resid) and ll_S(s, resid) give the
 // log-likelihoods.
 template <class LLT, class LLS>
@@ -255,7 +255,7 @@ void agess_update_target(arma::vec& bt, arma::vec& resid_T, std::vector<arma::ve
   }
 }
 
-// AGESS counterpart of update_source_joint_aft/general: each source's latent coordinates (w, a, then a0)
+// AGESS counterpart of update_sources: each source's latent coordinates (w, a, then a0)
 // one at a time, with that source's likelihood only.
 template <class LLS>
 void agess_update_sources(arma::mat& bs, std::vector<arma::vec>& resid_S, const std::vector<arma::mat>& X_s,
@@ -336,7 +336,7 @@ void agess_update_sources(arma::mat& bs, std::vector<arma::vec>& resid_S, const 
   }
 }
 
-// AGESS counterpart of update_target_group_aft/general: per group, the gate a_g and then each weight w_j
+// AGESS counterpart of update_target_group: per group, the gate a_g and then each weight w_j
 // of the group, one coordinate at a time; a0 last. ad holds one state per latent coordinate.
 template <class LLT, class LLS>
 void agess_update_target_group(arma::vec& bt, arma::vec& resid_T, std::vector<arma::vec>& resid_S,

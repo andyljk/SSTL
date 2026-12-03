@@ -2,7 +2,7 @@
 // [[Rcpp::depends(RcppArmadillo)]]
 // [[Rcpp::plugins(cpp17)]]
 
-#include "sstl_updates.h"
+#include "sstl_ess.h"
 #include "sstl_agess.h"
 #include "sstl_ext.h"
 #include "sstl_relu.h"
@@ -103,17 +103,14 @@ struct TOChain {
   bool intercept;
   int S_max;
   std::vector<uvec> id;
-  vec sd_0;
 
   vec b;
   double xi, sd_y, b0, lambda;
   vec resid, N_s;
 
-  // Slab scale tau = |xi| with xi ~ N(0, xi_prior^2) (half-normal), or (log_tau, SSTL <= 1.4.0)
-  // tau = exp(xi) with xi ~ N(0, 2^2)
-  bool log_tau = false;
+  // Slab scale tau = |xi| with xi ~ N(0, xi_prior^2) (half-normal)
   double xi_prior = 1.0;
-  double tau() const { return log_tau ? std::exp(xi) : std::abs(xi); }
+  double tau() const { return std::abs(xi); }
 
   // AGESS state: one per block, the iteration counter and the AirMCMC schedule
   bool agess = false;
@@ -136,16 +133,13 @@ struct TOChain {
   }
   void reset_resid() { resid = Y - b0 - X * beta(); }
 
-  // Adaptive states for the current blocks and prior sds, kept while they stay the same.
+  // Adaptive states for the current blocks (N(0, 1) latent priors), kept while the block sizes stay the same.
   void prepare_agess() {
     bool same = ad.size() == id.size();
-    for (size_t k = 0; same && k < id.size(); ++k) {
-      vec sd = sd_0.elem(id[k]);
-      same = ad[k].sd.n_elem == sd.n_elem && all(ad[k].sd == sd);
-    }
+    for (size_t k = 0; same && k < id.size(); ++k) same = ad[k].sd.n_elem == id[k].n_elem;
     if (same) return;
     ad.clear();
-    for (const uvec& idx : id) ad.push_back(sstl::new_adapt(sd_0.elem(idx)));
+    for (const uvec& idx : id) ad.push_back(sstl::new_adapt(ones(idx.n_elem)));
   }
 
   // sigma^2 ~ IG(ig_a, ig_c): Gaussian outcomes draw sigma^2 exactly from IG(ig_a + n / 2, ig_c + RSS / 2);
@@ -169,44 +163,30 @@ struct TOChain {
       return;
     }
     int fc = fam.code;
-    if (intercept) {
-      b0 = fam.aft ? sstl::update_intercept_to_aft(b0, resid, Y, C, sd_y, fc, 2.0)
-                   : sstl::update_intercept_to_general(b0, resid, Y, sd_y, fc, 2.0, fam.df);
-    }
+    auto ll = [&](const vec& r) {
+      return fam.aft ? sstl::log_lik_aft(r, Y, C, sd_y, fc) : sstl::log_lik_general_kernel(r, Y, sd_y, fc, fam.df);
+    };
+    if (intercept) b0 = sstl::update_intercept(b0, resid, 2.0, ll);
     if (agess) {
       ++ag_iter;
       sstl::AgessStep it{(double) ag_iter, std::pow((double) ag_iter, -2.0 / 3.0), ag_iter < one_d_until};
       std::vector<vec> no_resid;
       std::vector<mat> no_X;
       auto no_source = [](int, const vec&) { return 0.0; };
-      if (fam.aft) {
-        sstl::agess_update_target(b, resid, no_resid, X, no_X, id, ad, it, lambda, tau(), S_max, slab,
-                                  [&](const vec& r) { return sstl::log_lik_aft(r, Y, C, sd_y, fc); }, no_source, N_s);
-      } else {
-        sstl::agess_update_target(b, resid, no_resid, X, no_X, id, ad, it, lambda, tau(), S_max, slab,
-                                  [&](const vec& r) { return sstl::log_lik_general_kernel(r, Y, sd_y, fc, fam.df); },
-                                  no_source, N_s);
-      }
+      sstl::agess_update_target(b, resid, no_resid, X, no_X, id, ad, it, lambda, tau(), S_max, slab, ll, no_source, N_s);
     }
-    else if (fam.aft) sstl::update_blocks_aft(b, resid, X, Y, C, id, sd_0, lambda, tau(), sd_y, S_max, fc, slab, N_s);
-    else sstl::update_blocks_general(b, resid, X, Y, id, sd_0, lambda, tau(), sd_y, S_max, fc, slab, fam.df, N_s);
+    else sstl::update_blocks(b, resid, X, id, lambda, tau(), S_max, slab, ll, N_s);
 
-    if (!log_tau || (ext.on && slab <= 2)) { // residuals from unit-scale predictions (sstl_relu.h)
-      auto ll = [&](const vec& r) {
-        return fam.aft ? sstl::log_lik_aft(r, Y, C, sd_y, fc) : sstl::log_lik_general_kernel(r, Y, sd_y, fc, fam.df);
-      };
-      xi = sstl::ext::scale_to_stable(*this, log_tau ? 2.0 : xi_prior, ll);
-    } else {
-      vec Y_scale = Y - b0;
-      xi = fam.aft ? sstl::update_scale_aft(xi, Y_scale, resid, Y, C, sd_y, 2.0, fc)
-                   : sstl::update_scale_general(xi, Y_scale, resid, Y, sd_y, 2.0, fc, fam.df);
-    }
+    xi = sstl::ext::scale_to_stable(*this, xi_prior, ll); // residuals from unit-scale predictions (sstl_relu.h)
 
     // Outcome scale, shape or precision (logistic and Poisson have none). ig_a > 0 only for
     // families with an outcome scale; shape and precision keep their own priors.
     if (ig_a > 0.0) sd_y = sigma_ig();
-    else if (fam.aft) sd_y = sstl::update_sigma_to_aft(resid, Y, C, sd_y, fc, 0.1);
-    else if (fc != 2 && fc != 4) sd_y = sstl::update_sigma_to_general(resid, Y, sd_y, fc, (fc >= 5 && fc <= 7) ? 0.3 : 0.1, fam.df);
+    else if (fam.aft || (fc != 2 && fc != 4)) {
+      sd_y = sstl::update_sigma_mh(sd_y, (!fam.aft && fc >= 5 && fc <= 7) ? 0.3 : 0.1, fam.aft ? 0 : fc, [&](double sg) {
+        return fam.aft ? sstl::log_lik_aft(resid, Y, C, sg, fc) : sstl::log_lik_general(resid, Y, sg, fc, fam.df);
+      });
+    }
 
     if (ext.on) sstl::ext::sweep_to(*this, ext);
 
@@ -233,8 +213,6 @@ List eb_to(TOChain& ch, const List& eb, bool verbose, int width) {
   int N = eb["N"], burn = eb["burn"], K_block = eb["K_block"];
   double gamma_power = eb["gamma_power"], lr = eb["lr"], schedule = eb["schedule"];
   double lambda_min = eb["lambda_min"], lambda_max = eb["lambda_max"], polyak_start = eb["polyak_start"];
-  bool adagrad = as<std::string>(eb["optimizer"]) == "adagrad";
-  double adagrad_eps = eb["adagrad_eps"], max_log_step = eb["max_log_step"];
   int n_blocks = N / K_block;
 
   // Burn-in
@@ -245,8 +223,6 @@ List eb_to(TOChain& ch, const List& eb, bool verbose, int width) {
   double B_hat = mean_log_pnorm(a0.subvec(from, burn - 1)); // initial guess for E[log Phi(a0)]
 
   double lambda = ch.lambda;
-  double theta = std::log(lambda);
-  double G_acc = 0.0;
   vec mc_lam(n_blocks);
 
   ProgressBar pb(n_blocks, verbose, width);
@@ -258,19 +234,9 @@ List eb_to(TOChain& ch, const List& eb, bool verbose, int width) {
     double gamma_t = std::pow(t, -gamma_power);
     B_hat = (1 - gamma_t) * B_hat + gamma_t * mean_log_pnorm(a0);
 
-    if (!adagrad) {
-      double lambda_target = -lambda / B_hat;
-      double lr_t = lr / std::pow(t, schedule);
-      lambda = std::max(lambda_min, std::min(lambda_max, (1 - lr_t) * lambda + lr_t * lambda_target));
-      theta = std::log(lambda);
-    } else { // AdaGrad on theta = log(lambda)
-      double d_t = std::log(-1 / B_hat);
-      G_acc += d_t * d_t;
-      double lr_t = lr / (std::pow(t, schedule) * std::sqrt(G_acc + adagrad_eps));
-      theta += std::max(-max_log_step, std::min(max_log_step, lr_t * d_t));
-      theta = std::max(std::log(lambda_min), std::min(std::log(lambda_max), theta));
-      lambda = std::exp(theta);
-    }
+    double lambda_target = -lambda / B_hat;
+    double lr_t = lr / std::pow(t, schedule);
+    lambda = std::max(lambda_min, std::min(lambda_max, (1 - lr_t) * lambda + lr_t * lambda_target));
     ch.lambda = lambda;
     mc_lam(t - 1) = lambda;
     pb.update(t);
@@ -314,7 +280,6 @@ struct TLChain {
   int S_max;
   std::vector<uvec> id;
   double xi_prior;
-  vec sd_T;
 
   // state
   vec bt;
@@ -358,7 +323,6 @@ struct TLChain {
     S_max = S_max_;
     id = grouped ? groups : make_blocks(p(), block_size);
     xi_prior = xi_prior_;
-    sd_T = ones(d());
     if (!agess) return;
     // Adaptive states for these blocks, kept while the block sizes stay the same
     std::vector<uvec> blocks = id;
@@ -415,8 +379,10 @@ struct TLChain {
       double lp = -2.0 * ig_a * (ls_prop - ls) - ig_c * (1.0 / (s_prop * s_prop) - 1.0 / (sigma * sigma));
       return std::log(R::runif(0.0, 1.0)) < ll_prop - ll + lp ? s_prop : sigma;
     }
-    if (fam.aft) return sstl::update_sigma_jeffreys_tl_aft(resid, Y, s < 0 ? C_T : C_s[s], sigma, 0.1, fam.code);
-    return sstl::update_sigma_mh_tl_general(resid, Y, sigma, sigma_step(), fam.code, fam.df);
+    return sstl::update_sigma_mh(sigma, sigma_step(), fam.aft ? 0 : fam.code, [&](double sg) {
+      return fam.aft ? sstl::log_lik_aft(resid, Y, s < 0 ? C_T : C_s[s], sg, fam.code)
+                     : sstl::log_lik_general(resid, Y, sg, fam.code, fam.df);
+    });
   }
 
   void step() {
@@ -439,10 +405,7 @@ struct TLChain {
     };
 
     // Target: intercept, latent coefficients, slab scale, outcome scale
-    if (intercept) {
-      b0_T = fam.aft ? sstl::update_target_intercept_tl_aft(b0_T, resid_T, Y_T, C_T, sig_T, fc, 2.0)
-                     : sstl::update_target_intercept_tl_general(b0_T, resid_T, Y_T, sig_T, fc, 2.0, fam.df);
-    }
+    if (intercept) b0_T = sstl::update_intercept(b0_T, resid_T, 2.0, ll_T);
     double tau = std::abs(xi);
     if (agess) {
       if (grouped) sstl::agess_update_target_group(bt, resid_T, resid_S, X_T, X_s, groups, group_map, ad_T, it,
@@ -450,15 +413,9 @@ struct TLChain {
       else sstl::agess_update_target(bt, resid_T, resid_S, X_T, X_s, id, ad_T, it, lambda_T, tau, S_max, slab,
                                      ll_T, ll_S, N_t);
     } else if (grouped) {
-      if (fam.aft) sstl::update_target_group_aft(bt, resid_T, resid_S, X_T, Y_T, C_T, X_s, Y_s, C_s, id, group_map, sd_T,
-                                                 lambda_T, tau, sig_T, sig_s, S_max, fc, slab, N_t);
-      else sstl::update_target_group_general(bt, resid_T, resid_S, X_T, Y_T, X_s, Y_s, id, group_map, sd_T,
-                                             lambda_T, tau, sig_T, sig_s, S_max, fc, slab, fam.df, N_t);
+      sstl::update_target_group(bt, resid_T, resid_S, X_T, X_s, id, group_map, lambda_T, tau, S_max, slab, ll_T, ll_S, N_t);
     } else {
-      if (fam.aft) sstl::update_target_aft(bt, resid_T, resid_S, X_T, Y_T, C_T, X_s, Y_s, C_s, id, sd_T,
-                                           lambda_T, tau, sig_T, sig_s, S_max, fc, slab, N_t);
-      else sstl::update_target_general(bt, resid_T, resid_S, X_T, Y_T, X_s, Y_s, id, sd_T,
-                                       lambda_T, tau, sig_T, sig_s, S_max, fc, slab, fam.df, N_t);
+      sstl::update_target(bt, resid_T, resid_S, X_T, X_s, id, lambda_T, tau, S_max, slab, ll_T, ll_S, N_t);
     }
 
     // The ReLU extension's stable scale updates build their own responses (sstl_relu.h)
@@ -472,10 +429,7 @@ struct TLChain {
     }
     double sd_0 = grouped ? 2.0 : xi_prior;
     if (stable_scale) xi = sstl::ext::scale_target_stable(*this, sd_0, ll_T, ll_S);
-    else xi = fam.aft ? sstl::update_target_scale_aft(xi, sd_0, Y_T_scale, resid_T, Y_s_scale, resid_S,
-                                                 Y_T, C_T, Y_s, C_s, sig_T, sig_s, fc)
-                 : sstl::update_target_scale_general(xi, sd_0, Y_T_scale, resid_T, Y_s_scale, resid_S,
-                                                     Y_T, Y_s, sig_T, sig_s, fc, fam.df);
+    else xi = sstl::update_target_scale(xi, sd_0, Y_T_scale, resid_T, Y_s_scale, resid_S, ll_T, ll_S);
     beta_T = coef(bt, lambda_T, std::abs(xi));
     if (has_sigma() && !fix_sigma) sig_T = sigma_update(resid_T, Y_T, -1, sig_T);
 
@@ -493,10 +447,9 @@ struct TLChain {
   // Sources: intercepts, biases, slab scales, outcome scales
   template <class LLS>
   void step_sources(std::vector<vec>& Y_s_scale, const sstl::AgessStep& it, LLS& ll_S) {
-    int S = this->S(), fc = fam.code;
+    int S = this->S();
     if (intercept) {
-      if (fam.aft) sstl::update_source_intercepts_tl_aft(b0_s, resid_S, Y_s, C_s, sig_s, fc, 2.0);
-      else sstl::update_source_intercepts_tl_general(b0_s, resid_S, Y_s, sig_s, fc, 2.0, fam.df);
+      for (int s = 0; s < S; ++s) b0_s(s) = sstl::update_intercept(b0_s(s), resid_S[s], 2.0, [&](const vec& r) { return ll_S(s, r); });
     }
     vec tau_S = abs(xi_s);
     if (agess) {
@@ -504,22 +457,15 @@ struct TLChain {
                                                     S_max, slab, ll_S, N_s);
       else sstl::agess_update_sources(bs, resid_S, X_s, ad_S, it, lambda_s, tau_S, S_max, slab, ll_S, N_s);
     } else if (grouped) {
-      if (fam.aft) sstl::update_source_joint_group_aft(bs, resid_S, X_s, Y_s, C_s, id, group_map, lambda_s, tau_S,
-                                                       sig_s, S_max, fc, slab, N_s);
-      else sstl::update_source_joint_group_general(bs, resid_S, X_s, Y_s, id, group_map, lambda_s, tau_S,
-                                                   sig_s, S_max, fc, slab, fam.df, N_s);
-    } else if (ext.direct_inactive) {
-      sstl::ext::update_sources_direct(bs, resid_S, X_s, lambda_s, tau_S, S_max, slab, ll_S, N_s);
+      sstl::update_sources_group(bs, resid_S, X_s, id, group_map, lambda_s, tau_S, S_max, slab, ll_S, N_s);
     } else {
-      if (fam.aft) sstl::update_source_joint_aft(bs, resid_S, X_s, Y_s, C_s, lambda_s, tau_S, sig_s, S_max, fc, slab, N_s);
-      else sstl::update_source_joint_general(bs, resid_S, X_s, Y_s, lambda_s, tau_S, sig_s, S_max, fc, slab, fam.df, N_s);
+      sstl::update_sources(bs, resid_S, X_s, lambda_s, tau_S, S_max, slab, ext.direct_inactive, ll_S, N_s);
     }
 
     if (ext.on && slab <= 2) xi_s = sstl::ext::scale_sources_stable(*this, 0.2, ll_S);
     else {
       for (int s = 0; s < S; ++s) Y_s_scale[s] = Y_s[s] - b0_s(s) - X_s[s] * beta_T;
-      xi_s = fam.aft ? sstl::update_source_scales_aft(xi_s, 0.2, Y_s_scale, resid_S, Y_s, C_s, sig_s, fc)
-                   : sstl::update_source_scales_general(xi_s, 0.2, Y_s_scale, resid_S, Y_s, sig_s, fc, fam.df);
+      xi_s = sstl::update_source_scales(xi_s, 0.2, Y_s_scale, resid_S, ll_S);
     }
     if (has_sigma() && !fix_sigma) {
       for (int s = 0; s < S; ++s) sig_s(s) = sigma_update(resid_S[s], Y_s[s], s, sig_s(s));
@@ -736,7 +682,6 @@ List sstl_fit_to(const arma::mat& X, const arma::vec& Y, const arma::vec& C,
   NumericVector s2p = mcmc["sigma2_prior"];
   ch.ig_a = s2p[0];
   ch.ig_c = s2p[1];
-  ch.log_tau = mcmc["log_tau"];
   ch.xi_prior = 1.0; // EB uses the default slab-scale prior, as in transfer models
   // The extension runs in EB and in the main MCMC
   bool has_ext = mcmc.containsElementNamed("ext");
@@ -754,7 +699,6 @@ List sstl_fit_to(const arma::mat& X, const arma::vec& Y, const arma::vec& C,
     List eb_init = ebl["init"];
     ch.S_max = ebl["S.max"];
     ch.id = make_blocks(p, ebl["block_size"]);
-    ch.sd_0 = ones(2 * p + 1);
     ch.b = as<vec>(eb_init["b.c"]);
     ch.xi = eb_init["xi"];
     ch.sd_y = eb_init["sd_y"];
@@ -775,7 +719,6 @@ List sstl_fit_to(const arma::mat& X, const arma::vec& Y, const arma::vec& C,
   }
   ch.S_max = mcmc["S.max"];
   ch.id = make_blocks(p, mcmc["block_size"]);
-  ch.sd_0 = as<vec>(init["sd.0"]);
   if (ch.agess) ch.prepare_agess();
   ch.xi_prior = mcmc["xi_prior"];
   ch.reset_resid();

@@ -3,24 +3,17 @@
 
 namespace sstl {
 
-// keep these inline to avoid duplicate symbol linker issues
-inline double qnorm_custom(double p) { return R::qnorm(p, 0.0, 1.0, 1, 0); }
-inline double pnorm_custom(double x) { return R::pnorm(x, 0.0, 1.0, 1, 0); }
-
-inline arma::vec T_n1_cpp(arma::vec x) {
+// Gate activations: the indicator 1{x > 0} of the hard-gate slabs ('nlp', 'nlp2', 'gaussian')
+// and the ReLU max(x, 0) of the ReLU-gate slabs ('exp', 'poly').
+inline arma::vec T_ind_cpp(arma::vec x) {
   arma::uword n = x.n_elem;
   arma::vec out(n);
   for(arma::uword i = 0; i < n; ++i) {out[i] = (x[i] > 0.0);}
   return out;
 }
 
-inline arma::vec T_log_cpp(arma::vec x, double k=10.0) {
-  arma::uword n = x.n_elem;
-  arma::vec out(n);
-  double* out_ptr = out.memptr();
-  const double* x_ptr = x.memptr();
-  for(arma::uword i = 0; i < n; ++i) {out_ptr[i] = 1.0 / (1.0 + std::exp(-k * x_ptr[i]));}
-  return out;
+inline arma::vec T_relu_cpp(arma::vec x) {
+  return arma::max(x, zeros(size(x)));
 }
 
 // NLP slab: H(w) = phi * sign(w) * (exp(d * w^2) - 1)^(1 / (2 * d)).
@@ -28,29 +21,14 @@ inline arma::vec H_n1_cpp(arma::vec w, double phi=2.0, double d=2.0) {
   return phi * arma::sign(w) % arma::pow(arma::expm1(d * arma::square(w)), 0.5/d);
 }
 
-inline arma::vec T_n2_cpp(arma::vec x) {
-  arma::uword n = x.n_elem;
-  arma::vec out(n);
-  for(arma::uword i = 0; i < n; ++i) {out[i] = (x[i] > 0.0);}
-  return out;
-}
-
 // NLP2 slab: H(w) = phi * sign(w) * sqrt(abs(w)) * exp(w^2 / 2).
 inline arma::vec H_n2_cpp(arma::vec w, double phi=2.0) {
   return phi * arma::sign(w) % arma::sqrt(arma::abs(w)) % arma::exp(0.5 * arma::square(w));
 }
 
-inline arma::vec T_c_cpp(arma::vec x) {
-  return arma::max(x, zeros(size(x)));
-}
-
 // Polynomial-tail slab: H(w) = sign(w) * exp(w^2 / 2).
 inline arma::vec H_c_cpp(arma::vec w) {
   return arma::sign(w) % arma::exp(0.5 * arma::square(w));
-}
-
-inline arma::vec T_l_cpp(arma::vec x) {
-  return arma::max(x, zeros(size(x)));
 }
 
 // Identity weight transform H(w) = w for the exponential-tail and Gaussian slabs.
@@ -67,17 +45,10 @@ inline double threshold_from_a0(double a0, double lambda) {
 }
 
 
-inline double activation_scalar(double a_val, double thresh,
-                                int slab_code,
-                                bool approx = false,
-                                double k_apx = 10.0) {
+inline double activation_scalar(double a_val, double thresh, int slab_code) {
   double centered = a_val - thresh;
   if (slab_code == 1 || slab_code == 2) {
     return centered > 0.0 ? centered : 0.0;
-  }
-  if (slab_code == 3) {
-    return approx ? 1.0 / (1.0 + std::exp(-k_apx * centered))
-      : (centered > 0.0 ? 1.0 : 0.0);
   }
   return centered > 0.0 ? 1.0 : 0.0;
 }
@@ -100,41 +71,38 @@ inline arma::vec slab_weight_vec(const arma::vec& w, int slab_code) {
 
 // 3. Helper: Calculate Beta from latent vectors w, a, a0
 inline arma::vec get_beta(const arma::vec& w, const arma::vec& a, double tau,
-                          double a0, double lambda, int slab_code, bool approx=false, double k_apx=10.0) {
+                          double a0, double lambda, int slab_code) {
   double threshold = threshold_from_a0(a0, lambda);
 
   // beta = tau * H(w) * T(a - threshold), element-wise.
   if (slab_code==1){
-    return tau * H_l_cpp(w) % T_l_cpp(a - threshold);
+    return tau * H_l_cpp(w) % T_relu_cpp(a - threshold);
   }else if (slab_code==2){
-    return tau * H_c_cpp(w) % T_c_cpp(a - threshold);
+    return tau * H_c_cpp(w) % T_relu_cpp(a - threshold);
   }else if (slab_code == 3){
-    arma::vec act = approx ? T_log_cpp(a - threshold, k_apx) : T_n1_cpp(a - threshold);
+    arma::vec act = T_ind_cpp(a - threshold);
     return tau * H_n1_cpp(w) % act;
   }else if (slab_code == 5){
-    return tau * H_l_cpp(w) % T_n1_cpp(a - threshold);
+    return tau * H_l_cpp(w) % T_ind_cpp(a - threshold);
   }else {
-    return tau * H_n2_cpp(w) % T_n2_cpp(a - threshold);
+    return tau * H_n2_cpp(w) % T_ind_cpp(a - threshold);
   }
 }
 
 inline arma::vec get_beta_group(const arma::vec& w, const arma::vec& a_group,
                                 const Rcpp::IntegerVector& group_map,
-                                double tau, double a0, double lambda,
-                                int slab_code, bool approx = false,
-                                double k_apx = 10.0) {
+                                double tau, double a0, double lambda, int slab_code) {
   int p = w.n_elem;
   arma::vec a_expanded(p);
   for (int j = 0; j < p; ++j) {
     a_expanded(j) = a_group(group_map[j] - 1);
   }
-  return get_beta(w, a_expanded, tau, a0, lambda, slab_code, approx, k_apx);
+  return get_beta(w, a_expanded, tau, a0, lambda, slab_code);
 }
 
 // Scalar coefficient: tau_s * H(w_val) * T(a_val - thresh).
 inline double calc_scalar_beta(double w_val, double a_val, double thresh,
-                               double tau_s, int slab_code,
-                               bool approx = false, double k_apx = 10.0) {
+                               double tau_s, int slab_code) {
   double act, h_w;
   if (slab_code == 1){
     act = (a_val > thresh) ? (a_val - thresh) : 0.0;
@@ -143,7 +111,7 @@ inline double calc_scalar_beta(double w_val, double a_val, double thresh,
     act = (a_val > thresh) ? (a_val - thresh) : 0.0;
     h_w = (w_val > 0 ? 1.0 : -1.0) * std::exp(0.5 * w_val * w_val);
   } else if (slab_code == 3){
-    act = approx ? 1.0 / (1.0 + std::exp(-k_apx * (a_val-thresh))) : (a_val > thresh) ? 1.0 : 0.0;
+    act = (a_val > thresh) ? 1.0 : 0.0;
     h_w = 2.0 * (w_val > 0 ? 1.0 : -1.0) * std::pow(std::expm1(2.0 * w_val * w_val), 0.25);
   } else if (slab_code == 5) {
     act = (a_val > thresh) ? 1.0 : 0.0;
@@ -344,26 +312,15 @@ inline std::vector<arma::vec> vec_views(const Rcpp::List& x_list) {
   return out;
 }
 
-inline arma::vec calc_bias_vec(const arma::vec& bs_col, double tau_s, int p,
-                               double lambda, int slab_code,
-                               bool approx = false, double k_apx = 10.0) {
-  arma::vec w = bs_col.subvec(0, p-1);
-  arma::vec a = bs_col.subvec(p, 2*p-1);
-  double a0 = bs_col(2*p);
-  return get_beta(w, a, tau_s, a0, lambda, slab_code, approx, k_apx);
-}
-
 inline arma::vec calc_bias_vec_group(const arma::vec& bs_col, double tau_s,
                                      const Rcpp::IntegerVector& group_map,
-                                     double lambda, int slab_code,
-                                     bool approx = false,
-                                     double k_apx = 10.0) {
+                                     double lambda, int slab_code) {
   int p = group_map.size();
   int G = Rcpp::max(group_map);
   arma::vec w = bs_col.subvec(0, p - 1);
   arma::vec a = bs_col.subvec(p, p + G - 1);
   double a0 = bs_col(p + G);
-  return get_beta_group(w, a, group_map, tau_s, a0, lambda, slab_code, approx, k_apx);
+  return get_beta_group(w, a, group_map, tau_s, a0, lambda, slab_code);
 }
 
 } // namespace sstl

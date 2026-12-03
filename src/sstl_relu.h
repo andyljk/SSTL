@@ -317,7 +317,7 @@ inline bool exchange(const Model& M, std::vector<Study>& st, arma::uword i, arma
 //     then w = sign(w) r and a = psi + |c| / (tau g(r)); inactive weights from N(0, 1);
 //  2. t = log tau, with d_i = |c_i| / g(r_i) over the s active coordinates:
 //     -e^{2t} / (2 s_tau^2) + (1 - s) t - psi e^{-t} sum d_i - e^{-2t} sum d_i^2 / 2, then a sign for xi
-//     (tau = |xi|); with tau = exp(xi) the prior term is -t^2 / (2 s_tau^2) and the linear term -s t;
+//     (tau = |xi|);
 //  3. psi: -(s + 1) psi^2 / 2 - psi sum (a_i - psi) + (lambda + p - s - 1) log Phi(psi), stored as
 //     a0 = Phi^{-1}(Phi(psi)^lambda); active gates keep their excess, inactive gates are drawn below psi.
 // Each step is a slice update of the stated conditional, so the coefficients never change.
@@ -358,7 +358,6 @@ inline void interweave_relu(const Model& M, Study& st) {
   auto logf_t = [&](double t) {
     double e = std::exp(-t);
     if (s > 0 && !(gate_ok(thr, dmin * e) && gate_ok(thr, dmax * e))) return R_NegInf;
-    if (st.log_tau) return -0.5 * t * t / (st.s_tau * st.s_tau) - s * t - thr * e * d1 - 0.5 * e * e * d2;
     return -0.5 * std::exp(2.0 * t) / (st.s_tau * st.s_tau) + (1.0 - s) * t - thr * e * d1 - 0.5 * e * e * d2;
   };
   double t_new = slice1(logf_t, std::log(tau)), tau_new = std::exp(t_new);
@@ -366,8 +365,7 @@ inline void interweave_relu(const Model& M, Study& st) {
     b[p + A[q]] = thr + d[q] / tau_new;
     check_gate(b[p + A[q]], thr, true, "ReLU scale interweaving");
   }
-  if (st.log_tau) *st.xi = t_new;
-  else *st.xi = (R::runif(0.0, 1.0) < 0.5 ? 1.0 : -1.0) * tau_new;
+  *st.xi = (R::runif(0.0, 1.0) < 0.5 ? 1.0 : -1.0) * tau_new;
 
   // Threshold
   std::vector<double> ex(s);
@@ -628,8 +626,7 @@ arma::vec scale_sources_stable(Chain& ch, double sd_0, LLS& ll_S) {
 
 // The ESS update of the target-only slab-scale shadow xi (prior N(0, sd_0^2), at most 20 proposals
 // before keeping the current value, as in update_scale_general / update_scale_aft), with residuals
-// evaluated from the unit-scale prediction as in scale_target_stable. tau = |xi|, or exp(xi) when
-// ch.log_tau.
+// evaluated from the unit-scale prediction as in scale_target_stable. tau = |xi|.
 template <class Chain, class LL>
 double scale_to_stable(Chain& ch, double sd_0, LL& ll) {
   int p = ch.p();
@@ -644,7 +641,7 @@ double scale_to_stable(Chain& ch, double sd_0, LL& ll) {
   arma::vec r;
   for (int iter = 0; iter < 20; ++iter) {
     double xi_prop = xi * std::cos(theta) + nu * std::sin(theta);
-    r = Yb - (ch.log_tau ? std::exp(xi_prop) : std::abs(xi_prop)) * z;
+    r = Yb - std::abs(xi_prop) * z;
     if (ll(r) > log_y) {
       ch.resid.swap(r);
       return xi_prop;

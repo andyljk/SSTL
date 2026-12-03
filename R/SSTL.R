@@ -31,7 +31,8 @@
 #'   If FALSE, use the supplied logged times. Ignored for general outcome families.
 #' @param intercept Whether to estimate an intercept in each study.
 #' @param slab Slab transformation, one of 'exp', 'poly', 'nlp', 'nlp2', or
-#'   'guassian'; passed to both EB and MCMC.
+#'   'gaussian' (the earlier spelling 'guassian' is also accepted); passed to
+#'   both EB and MCMC.
 #' @param df Fixed positive degrees of freedom for Student-t outcomes.
 #' @param quantile_level Quantile level q, strictly between 0 and 1, for
 #'   'Quantile' outcomes (0.5, the median). The working density of y given the
@@ -42,8 +43,7 @@
 #'   (1), K_block (iterations per SAEM update, 10), gamma_power (Robbins-Monro
 #'   step exponent, 0.9), lr (learning rate, 0.1), schedule (learning-rate decay
 #'   exponent, 0.5), lambda_min, lambda_max (1e4), and polyak_start (0.9).
-#'   Target-only models also accept optimizer ('legacy' or 'adagrad'),
-#'   adagrad_eps (1e-8), and max_log_step (0.35), with lambda_min 1e-6. Transfer
+#'   Target-only models use lambda_min 1e-6. Transfer
 #'   models also accept polyak (TRUE) and warm_start (TRUE: ten MCEM iterations of
 #'   300 draws before SAEM), with lambda_min 1e-3. S.max and block_size given in
 #'   ... also apply to EB unless set here.
@@ -57,8 +57,8 @@
 #'   ESS is sampler = 'ESS' with ess_ext = FALSE. sampler = 'AGESS' with
 #'   ess_ext = TRUE (non-grouped models) adds the extended moves to the AGESS
 #'   sweep (see Details). Draws identical to SSTL
-#'   1.4.0 (ESS or AGESS) also need sigma2_prior = c(0, 0) for families with an
-#'   outcome scale and, for target-only models, tau_prior = 'lognormal'.
+#'   1.4.0 (ESS or AGESS, transfer models) also need sigma2_prior = c(0, 0) for
+#'   families with an outcome scale.
 #' @param ... Additional sampler arguments:
 #'   \describe{
 #'     \item{S.max}{Maximum slice iterations per update (100 for target-only,
@@ -66,22 +66,17 @@
 #'     \item{block_size}{Number of coefficients updated jointly (1).}
 #'     \item{debug}{If TRUE, also return latent draws, slab scales, and slice
 #'       iteration counts.}
-#'     \item{b.c, sd.0, xi, sd_y, b0}{Target-only initial latent vector, prior
-#'       standard deviations of the latent parameters, slab-scale shadow
-#'       variable (1), outcome scale, shape or precision (1), and intercept (0).
-#'       The extended sampler needs the default sd.0 (all ones); pass
-#'       ess_ext = FALSE for other values.}
+#'     \item{b.c, xi, sd_y, b0}{Target-only initial latent vector, slab-scale
+#'       shadow variable (1), outcome scale, shape or precision (1), and
+#'       intercept (0).}
 #'     \item{bt.c, bs.c, xi, xi_s, sig_T, sig_s, b0_T, b0_s}{Transfer-model initial
 #'       target and source latent parameters, slab-scale shadow variables (0.5),
 #'       outcome scales (1), and intercepts (0).}
-#'     \item{tau_prior}{Prior on the target slab scale tau. 'half-normal'
-#'       (default): tau = |xi| with xi ~ N(0, xi_prior^2). Target-only models
-#'       also accept 'lognormal', the prior of SSTL 1.4.0 and earlier: tau =
-#'       exp(xi) with xi ~ N(0, 2^2). Source slab scales are half-normal with
-#'       standard deviation 0.2.}
 #'     \item{xi_prior}{Prior standard deviation of the target slab-scale shadow
-#'       variable under the half-normal prior in non-grouped models (1); the EB
-#'       stage always uses 1. Grouped models use 2 in both stages.}
+#'       variable in non-grouped models (1): the target slab scale is tau = |xi|
+#'       with xi ~ N(0, xi_prior^2). The EB stage always uses 1. Grouped models
+#'       use 2 in both stages. Source slab scales are half-normal with standard
+#'       deviation 0.2.}
 #'     \item{fix_sigma}{Transfer models: if TRUE, hold sig_T and sig_s fixed during
 #'       the main MCMC instead of updating them (FALSE). With EB = TRUE, EB still
 #'       estimates them and the main MCMC holds them at EB's final draw.}
@@ -147,7 +142,7 @@
 #'   AGESS's, so direct_inactive (FALSE there) and outer_ess = FALSE are not
 #'   available.
 #'
-#'   With a hard-indicator slab ('nlp', 'nlp2', 'guassian') the defaults are
+#'   With a hard-indicator slab ('nlp', 'nlp2', 'gaussian') the defaults are
 #'   factor_reps = 4, source_pair_reps = 0, exchange_reps = 0 and
 #'   working_sd = 3; the support proposals integrate the threshold out, the
 #'   interweaving updates the slab scales, and the GHF thresholds are the
@@ -243,8 +238,8 @@ SSTL <- function(X, Y, X_s=list(), Y_s=list(), group_map=NULL,
     stop("family must be one of ", paste0("'", c(names(fam_map), if (!aft) c("weibull", "lognormal", "loglogistic")),
                                           "'", collapse = ", "), " for this model.")
   }
-  slab_code <- unname(c("exp" = 1, "poly" = 2, "nlp" = 3, "nlp2" = 4, "guassian" = 5)[tolower(slab)])
-  if (is.na(slab_code)) stop("slab must be 'exp', 'poly', 'nlp', 'nlp2', or 'guassian'.")
+  slab_code <- unname(c("exp" = 1, "poly" = 2, "nlp" = 3, "nlp2" = 4, "gaussian" = 5, "guassian" = 5)[tolower(slab)])
+  if (is.na(slab_code)) stop("slab must be 'exp', 'poly', 'nlp', 'nlp2', or 'gaussian'.")
 
   if (aft) {
     if (log) {
@@ -286,9 +281,9 @@ SSTL <- function(X, Y, X_s=list(), Y_s=list(), group_map=NULL,
 
   # ---- sampler options passed through ...
   opts <- list(...)
-  allowed <- c("S.max", "block_size", "debug", "sigma2_prior", "ess_ext", "tau_prior",
+  allowed <- c("S.max", "block_size", "debug", "sigma2_prior", "ess_ext",
                if (transfer) c("bt.c", "bs.c", "xi", "xi_s", "sig_T", "sig_s", "b0_T", "b0_s", "fix_sigma", if (!grouped) "xi_prior")
-               else c("b.c", "sd.0", "xi", "sd_y", "b0", "xi_prior"))
+               else c("b.c", "xi", "sd_y", "b0", "xi_prior"))
   if (length(opts) && (is.null(names(opts)) || any(!names(opts) %in% allowed))) {
     bad <- if (is.null(names(opts))) "(unnamed)" else setdiff(names(opts), allowed)
     stop("Unknown sampler argument(s) for the ", model, " model: ", paste(bad, collapse = ", "),
@@ -299,14 +294,7 @@ SSTL <- function(X, Y, X_s=list(), Y_s=list(), group_map=NULL,
   mcmc <- list(N = N, S.max = opt("S.max", if (transfer) 500 else 100),
                block_size = opt("block_size", 1), debug = isTRUE(opt("debug", FALSE)),
                xi_prior = opt("xi_prior", 1), agess = sampler == "AGESS", fix_sigma = isTRUE(opt("fix_sigma", FALSE)))
-  # Slab scales: half-normal priors (tau = |xi|); target-only models can keep the log-normal prior of
-  # SSTL <= 1.4.0 (tau = exp(xi), xi ~ N(0, 2^2))
-  tau_prior <- opt("tau_prior", "half-normal")
-  if (!identical(tau_prior, "half-normal") && !(identical(tau_prior, "lognormal") && !transfer)) {
-    stop("tau_prior must be 'half-normal'", if (!transfer) " or 'lognormal'", ".")
-  }
-  mcmc$log_tau <- tau_prior == "lognormal"
-  if (mcmc$log_tau && !is.null(opts$xi_prior)) stop("xi_prior applies to the half-normal slab-scale prior only.")
+  # Slab scales: half-normal priors (tau = |xi|)
   if (!grouped && (length(mcmc$xi_prior) != 1 || !is.finite(mcmc$xi_prior) || mcmc$xi_prior <= 0)) {
     stop("xi_prior must be a positive number.")
   }
@@ -328,13 +316,12 @@ SSTL <- function(X, Y, X_s=list(), Y_s=list(), group_map=NULL,
                K_block = 10, gamma_power = 0.9, lr = 0.1, schedule = 0.5,
                lambda_max = 1e4, polyak_start = 0.9)
     eb <- c(eb, if (transfer) list(lambda_min = 1e-3, polyak = TRUE, warm_start = TRUE)
-                else list(lambda_min = 1e-6, optimizer = "legacy", adagrad_eps = 1e-8, max_log_step = 0.35))
+                else list(lambda_min = 1e-6))
     for (nm in c("S.max", "block_size")) if (!is.null(opts[[nm]])) eb[[nm]] <- opts[[nm]]
     if (length(EB_control) && (is.null(names(EB_control)) || any(!names(EB_control) %in% names(eb)))) {
       stop("EB_control must be a named list of tuning arguments: ", paste(names(eb), collapse = ", "), ".")
     }
     eb <- utils::modifyList(eb, EB_control)
-    if (!transfer) eb$optimizer <- match.arg(eb$optimizer, c("legacy", "adagrad"))
     if (transfer && (!is.logical(eb$warm_start) || length(eb$warm_start) != 1 || is.na(eb$warm_start))) {
       stop("warm_start must be TRUE or FALSE.")
     }
@@ -374,22 +361,21 @@ SSTL <- function(X, Y, X_s=list(), Y_s=list(), group_map=NULL,
       list(b0_T = opt("b0_T", 0), b0_s = opt("b0_s", rep(0, S)))
     } else draw_init_tl(opts)
   } else {
-    sd0 <- opt("sd.0", rep(1, 2 * p + 1))
-    draw_init_to <- function(user, sd0) {
-      st <- list(b.c = if (is.null(user$b.c)) rnorm(2 * p + 1, 0, sd0) else as.numeric(user$b.c),
+    draw_init_to <- function(user) {
+      st <- list(b.c = if (is.null(user$b.c)) rnorm(2 * p + 1) else as.numeric(user$b.c),
                  xi = if (is.null(user$xi)) 1 else user$xi,
                  sd_y = if (no_scale || is.null(user$sd_y)) 1 else user$sd_y,
-                 b0 = if (is.null(user$b0)) 0 else user$b0, sd.0 = sd0)
-      if (length(st$b.c) != 2 * p + 1 || length(st$sd.0) != 2 * p + 1) stop("b.c and sd.0 need 2p + 1 values.")
+                 b0 = if (is.null(user$b0)) 0 else user$b0)
+      if (length(st$b.c) != 2 * p + 1) stop("b.c needs 2p + 1 values.")
       if (!no_scale && (length(st$sd_y) != 1 || !is.finite(st$sd_y) || st$sd_y <= 0)) {
         stop("sd_y must be a positive number.")
       }
       st
     }
     init <- if (EB) {
-      eb$init <- draw_init_to(opts["b0"], rep(1, 2 * p + 1))
-      list(b0 = opt("b0", 0), sd.0 = sd0)
-    } else draw_init_to(opts, sd0)
+      eb$init <- draw_init_to(opts["b0"])
+      list(b0 = opt("b0", 0))
+    } else draw_init_to(opts)
   }
 
   # ---- extended sampler: on by default for non-grouped models with the ESS sweep; with AGESS on request
@@ -409,10 +395,7 @@ SSTL <- function(X, Y, X_s=list(), Y_s=list(), group_map=NULL,
     if (transfer && any(c(st0$xi, st0$xi_s) == 0)) {
       stop("ess_ext requires nonzero initial xi and xi_s.")
     }
-    if (!transfer && !mcmc$log_tau && st0$xi == 0) stop("ess_ext requires a nonzero initial xi.")
-    if (!transfer && any(init$sd.0 != 1)) {
-      stop("ess_ext requires the default sd.0 (standard normal latent priors); use ess_ext = FALSE for other values.")
-    }
+    if (!transfer && st0$xi == 0) stop("ess_ext requires a nonzero initial xi.")
     relu <- slab_code %in% 1:2
     defaults <- list(direct_inactive = sampler == "ESS", factor_reps = if (relu) 6 else 4, pair_prob = 0.8, quad_prob = 0,
                      source_pair_reps = if (relu) 1 else 0, exchange_reps = if (relu) 12 else 0, asis = TRUE,
