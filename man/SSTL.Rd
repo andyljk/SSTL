@@ -22,9 +22,10 @@ SSTL(
   intercept = TRUE,
   slab = "exp",
   df = 4,
+  quantile_level = 0.5,
   EB_control = list(),
   verbose = 1,
-  sampler = "AGESS",
+  sampler = NULL,
   ...
 )
 }
@@ -41,9 +42,10 @@ one per predictor. Supplying this selects grouped transfer learning.}
 \item{family}{Outcome family: 'Gaussian', 'Logistic' (binary 0/1),
 'Student-t', 'Poisson' or 'Negative-binomial' (nonnegative integer counts,
 log link), 'Gamma' (positive response, log link), 'Beta' (response strictly
-between 0 and 1, logit link), 'Weibull', 'Lognormal', or 'Loglogistic'.
-Case-insensitive. Negative-binomial, gamma, and beta are not supported for
-grouped models.}
+between 0 and 1, logit link), 'Quantile' (asymmetric Laplace working
+likelihood for the quantile_level quantile, identity link, uncensored
+responses), 'Weibull', 'Lognormal', or 'Loglogistic'. Case-insensitive.
+Negative-binomial, gamma, and beta are not supported for grouped models.}
 
 \item{EB}{Whether to estimate thresholds by empirical Bayes before MCMC.}
 
@@ -70,6 +72,11 @@ If FALSE, use the supplied logged times. Ignored for general outcome families.}
 
 \item{df}{Fixed positive degrees of freedom for Student-t outcomes.}
 
+\item{quantile_level}{Quantile level q, strictly between 0 and 1, for
+'Quantile' outcomes (0.5, the median). The working density of y given the
+linear predictor eta is q (1 - q) / sigma exp(-rho_q((y - eta) / sigma)),
+with check loss rho_q(u) = u (q - 1{u < 0}).}
+
 \item{EB_control}{Named list of EB tuning arguments. All models accept N
 (default 5000), burn (1000), S.max (50; 500 for grouped models), block_size
 (1), K_block (iterations per SAEM update, 10), gamma_power (Robbins-Monro
@@ -85,9 +92,13 @@ models also accept polyak (TRUE) and warm_start (TRUE: ten MCEM iterations of
 if 0, run quietly.}
 
 \item{sampler}{Update of the latent coefficient blocks in EB and MCMC:
-'AGESS' (default), adaptive generalized elliptical slice sampling (Marco
-and Tokdar, arXiv:2605.21659), or 'ESS', plain elliptical slice sampling
-as in SSTL 1.1.2 (identical output).}
+'ESS', elliptical slice sampling, or 'AGESS', adaptive generalized
+elliptical slice sampling (Marco and Tokdar, arXiv:2605.21659). NULL
+(default) selects 'ESS' for non-grouped models, where the extended moves
+of ess_ext are then on by default, and 'AGESS' for grouped models. Plain
+ESS is sampler = 'ESS' with ess_ext = FALSE. Draws identical to SSTL
+1.4.0 (ESS or AGESS) also need sigma2_prior = c(0, 0) for families with an
+outcome scale and, for target-only models, tau_prior = 'lognormal'.}
 
 \item{...}{Additional sampler arguments:
 \describe{
@@ -98,30 +109,39 @@ as in SSTL 1.1.2 (identical output).}
 iteration counts.}
 \item{b.c, sd.0, xi, sd_y, b0}{Target-only initial latent vector, prior
 standard deviations of the latent parameters, slab-scale shadow
-variable (1), outcome scale (1), and intercept (0).}
+variable (1), outcome scale, shape or precision (1), and intercept (0).
+The extended sampler needs the default sd.0 (all ones); pass
+ess_ext = FALSE for other values.}
 \item{bt.c, bs.c, xi, xi_s, sig_T, sig_s, b0_T, b0_s}{Transfer-model initial
 target and source latent parameters, slab-scale shadow variables (0.5),
 outcome scales (1), and intercepts (0).}
+\item{tau_prior}{Prior on the target slab scale tau. 'half-normal'
+(default): tau = |xi| with xi ~ N(0, xi_prior^2). Target-only models
+also accept 'lognormal', the prior of SSTL 1.4.0 and earlier: tau =
+exp(xi) with xi ~ N(0, 2^2). Source slab scales are half-normal with
+standard deviation 0.2.}
 \item{xi_prior}{Prior standard deviation of the target slab-scale shadow
-variable in non-grouped transfer models (1).}
+variable under the half-normal prior in non-grouped models (1); the EB
+stage always uses 1. Grouped models use 2 in both stages.}
 \item{fix_sigma}{Transfer models: if TRUE, hold sig_T and sig_s fixed during
 the main MCMC instead of updating them (FALSE). With EB = TRUE, EB still
 estimates them and the main MCMC holds them at EB's final draw.}
-\item{sigma2_prior}{Transfer models with 'Gaussian', 'Student-t' or AFT
-outcomes: shape and scale (a, c) of an inverse-gamma prior on each
-study's squared outcome scale, sigma^2 ~ IG(a, c). 'Gaussian' scales are
-then drawn exactly from IG(a + n / 2, c + RSS / 2); the others by the
-log-scale Metropolis-Hastings step with the prior in its ratio. It also
-applies to the EB stage. NULL (default) keeps the historical update, whose
-implied prior is p(sigma) proportional to 1 / sigma, except with ess_ext,
-which uses c(0.1, 0.1); a fit meant to target the same posterior as an
-ess_ext fit must pass the same sigma2_prior.}
-\item{ess_ext}{Non-grouped transfer models with sampler = 'ESS': TRUE or
-a named list enabling the extended ESS sampler in EB and the main MCMC
-(see Details). NULL (default) leaves the sampler unchanged.}
+\item{sigma2_prior}{'Gaussian', 'Student-t', 'Quantile' and AFT outcomes:
+shape and scale (a, c) of the inverse-gamma prior on each study's
+squared outcome scale, sigma^2 ~ IG(a, c); c(0.1, 0.1) by default.
+'Gaussian' scales are drawn exactly from IG(a + n / 2, c + RSS / 2); the
+others by log-scale Metropolis-Hastings (proposal standard deviation 0.1)
+with the prior in its ratio. It also applies to the EB stage. c(0, 0)
+restores the update of SSTL 1.4.0 and earlier, whose implied prior is
+p(sigma) proportional to 1 / sigma. Negative-binomial shape, gamma shape
+and beta precision keep their own priors (see Details).}
+\item{ess_ext}{Non-grouped models with sampler = 'ESS' and at least two
+predictors: TRUE (the default there), FALSE for plain ESS, or a named
+list of settings for the extended ESS sampler, which then runs in EB and
+the main MCMC (see Details).}
 }
-For 'Gaussian' and 'Student-t' the outcome scale is the standard deviation
-or scale; for 'Negative-binomial' and 'Gamma' it is the shape, and for
+For 'Gaussian', 'Student-t', 'Quantile' and the AFT families the outcome
+scale is the standard deviation or scale sigma; for 'Negative-binomial' and 'Gamma' it is the shape, and for
 'Beta' the precision. It is fixed at 1 for 'Logistic' and 'Poisson'. EB's
 final state replaces the initial MCMC states when EB is TRUE.}
 }
@@ -146,8 +166,7 @@ copied on the AirMCMC schedule). It runs over the whole chain, EB
 included, so draws differ from ESS for the same seed.
 
 Shape and precision parameters are updated by log-scale
-Metropolis-Hastings with proposal standard deviation 0.3 (0.1 for other
-scales and for grouped models). The negative-binomial shape has an
+Metropolis-Hastings with proposal standard deviation 0.3. The negative-binomial shape has an
 inverse-gamma prior with shape 0.4 and scale 0.3; gamma shape and beta
 precision have Gamma(shape = 0.01, rate = 0.01) priors.
 
@@ -167,8 +186,13 @@ in the target and every source at once; interweaving with the active
 coefficients held fixed (asis, TRUE); and with probability ghf_prob (0.1)
 the GHF kernel: a gate refresh given the supports, one joint ESS update of
 all thresholds, and a prior refresh of the full coefficient state when
-every support is empty. Supported families: 'Gaussian', 'Logistic',
-'Poisson' and the AFT families. The added moves, GHF included, hold the
+every support is empty. In target-only models the same moves act on the
+target coefficients alone (no source moves). Every family is supported:
+the working Gaussian approximations use the score and the observed
+information of the log-likelihood (Fisher information for 'Beta';
+q (1 - q) / sigma^2 for 'Quantile'), and the moves condition on the
+current Student-t df, shapes, precisions and outcome scales, which keep
+their own updates. The added moves, GHF included, hold the
 intercepts fixed; the ESS sweep updates them as in plain ESS and AGESS
 (an elliptical slice step under their N(0, 2^2) prior). With EB = TRUE the
 extension also runs during EB, whose threshold updates are unchanged.
@@ -189,9 +213,9 @@ thresholds and gates; and the slab-scale updates of the ESS sweep evaluate
 residuals from unit-scale predictions.
 
 Outcome scales are estimated with the inverse-gamma prior sigma2_prior
-(default IG(0.1, 0.1)) unless fix_sigma = TRUE (main MCMC only; EB always
-estimates them). For 'Gaussian' outcomes GHF then integrates each sigma^2
-out and redraws it afterwards, the construction under which the uniform
+(default IG(0.1, 0.1)) unless fix_sigma = TRUE (transfer models, main MCMC only; EB always
+estimates them). For 'Gaussian' outcomes with a positive sigma2_prior GHF
+then integrates each sigma^2 out and redraws it afterwards, the construction under which the uniform
 ergodicity result for fixed noise extends to estimated noise (shown for
 hard gates and intercept = FALSE; the same argument applies to the ReLU
 selector). With intercept = TRUE, GHF in every family conditions on the

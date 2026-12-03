@@ -13,9 +13,9 @@
 #' @param n_k Source sample sizes: one value used for every source, or one
 #'   value per source. Ignored when K = 0.
 #' @param K Number of source studies; 0 generates the target study only.
-#' @param family Outcome family, as in [SSTL()]: 'Gaussian', 'Logistic',
-#'   'Student-t', 'Poisson', 'Negative-binomial', 'Gamma', 'Beta', 'Weibull',
-#'   'Lognormal', or 'Loglogistic'. Case-insensitive.
+#' @param family Outcome family, as in [SSTL()] except 'Quantile': 'Gaussian',
+#'   'Logistic', 'Student-t', 'Poisson', 'Negative-binomial', 'Gamma', 'Beta',
+#'   'Weibull', 'Lognormal', or 'Loglogistic'. Case-insensitive.
 #' @param s0 Number of nonzero target coefficients (the first s0 predictors).
 #' @param signal Magnitude of the nonzero target coefficients: one value, or
 #'   s0 values.

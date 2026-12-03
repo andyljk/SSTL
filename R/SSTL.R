@@ -14,9 +14,10 @@
 #' @param family Outcome family: 'Gaussian', 'Logistic' (binary 0/1),
 #'   'Student-t', 'Poisson' or 'Negative-binomial' (nonnegative integer counts,
 #'   log link), 'Gamma' (positive response, log link), 'Beta' (response strictly
-#'   between 0 and 1, logit link), 'Weibull', 'Lognormal', or 'Loglogistic'.
-#'   Case-insensitive. Negative-binomial, gamma, and beta are not supported for
-#'   grouped models.
+#'   between 0 and 1, logit link), 'Quantile' (asymmetric Laplace working
+#'   likelihood for the quantile_level quantile, identity link, uncensored
+#'   responses), 'Weibull', 'Lognormal', or 'Loglogistic'. Case-insensitive.
+#'   Negative-binomial, gamma, and beta are not supported for grouped models.
 #' @param EB Whether to estimate thresholds by empirical Bayes before MCMC.
 #' @param N Number of main MCMC iterations, including any warmup the user discards.
 #' @param burn Number of initial main MCMC iterations excluded from posterior
@@ -32,6 +33,10 @@
 #' @param slab Slab transformation, one of 'exp', 'poly', 'nlp', 'nlp2', or
 #'   'guassian'; passed to both EB and MCMC.
 #' @param df Fixed positive degrees of freedom for Student-t outcomes.
+#' @param quantile_level Quantile level q, strictly between 0 and 1, for
+#'   'Quantile' outcomes (0.5, the median). The working density of y given the
+#'   linear predictor eta is q (1 - q) / sigma exp(-rho_q((y - eta) / sigma)),
+#'   with check loss rho_q(u) = u (q - 1{u < 0}).
 #' @param EB_control Named list of EB tuning arguments. All models accept N
 #'   (default 5000), burn (1000), S.max (50; 500 for grouped models), block_size
 #'   (1), K_block (iterations per SAEM update, 10), gamma_power (Robbins-Monro
@@ -45,9 +50,13 @@
 #' @param verbose If 1, print stage labels and the EB/MCMC progress bars;
 #'   if 0, run quietly.
 #' @param sampler Update of the latent coefficient blocks in EB and MCMC:
-#'   'AGESS' (default), adaptive generalized elliptical slice sampling (Marco
-#'   and Tokdar, arXiv:2605.21659), or 'ESS', plain elliptical slice sampling
-#'   as in SSTL 1.1.2 (identical output).
+#'   'ESS', elliptical slice sampling, or 'AGESS', adaptive generalized
+#'   elliptical slice sampling (Marco and Tokdar, arXiv:2605.21659). NULL
+#'   (default) selects 'ESS' for non-grouped models, where the extended moves
+#'   of ess_ext are then on by default, and 'AGESS' for grouped models. Plain
+#'   ESS is sampler = 'ESS' with ess_ext = FALSE. Draws identical to SSTL
+#'   1.4.0 (ESS or AGESS) also need sigma2_prior = c(0, 0) for families with an
+#'   outcome scale and, for target-only models, tau_prior = 'lognormal'.
 #' @param ... Additional sampler arguments:
 #'   \describe{
 #'     \item{S.max}{Maximum slice iterations per update (100 for target-only,
@@ -57,30 +66,39 @@
 #'       iteration counts.}
 #'     \item{b.c, sd.0, xi, sd_y, b0}{Target-only initial latent vector, prior
 #'       standard deviations of the latent parameters, slab-scale shadow
-#'       variable (1), outcome scale (1), and intercept (0).}
+#'       variable (1), outcome scale, shape or precision (1), and intercept (0).
+#'       The extended sampler needs the default sd.0 (all ones); pass
+#'       ess_ext = FALSE for other values.}
 #'     \item{bt.c, bs.c, xi, xi_s, sig_T, sig_s, b0_T, b0_s}{Transfer-model initial
 #'       target and source latent parameters, slab-scale shadow variables (0.5),
 #'       outcome scales (1), and intercepts (0).}
+#'     \item{tau_prior}{Prior on the target slab scale tau. 'half-normal'
+#'       (default): tau = |xi| with xi ~ N(0, xi_prior^2). Target-only models
+#'       also accept 'lognormal', the prior of SSTL 1.4.0 and earlier: tau =
+#'       exp(xi) with xi ~ N(0, 2^2). Source slab scales are half-normal with
+#'       standard deviation 0.2.}
 #'     \item{xi_prior}{Prior standard deviation of the target slab-scale shadow
-#'       variable in non-grouped transfer models (1).}
+#'       variable under the half-normal prior in non-grouped models (1); the EB
+#'       stage always uses 1. Grouped models use 2 in both stages.}
 #'     \item{fix_sigma}{Transfer models: if TRUE, hold sig_T and sig_s fixed during
 #'       the main MCMC instead of updating them (FALSE). With EB = TRUE, EB still
 #'       estimates them and the main MCMC holds them at EB's final draw.}
-#'     \item{sigma2_prior}{Transfer models with 'Gaussian', 'Student-t' or AFT
-#'       outcomes: shape and scale (a, c) of an inverse-gamma prior on each
-#'       study's squared outcome scale, sigma^2 ~ IG(a, c). 'Gaussian' scales are
-#'       then drawn exactly from IG(a + n / 2, c + RSS / 2); the others by the
-#'       log-scale Metropolis-Hastings step with the prior in its ratio. It also
-#'       applies to the EB stage. NULL (default) keeps the historical update, whose
-#'       implied prior is p(sigma) proportional to 1 / sigma, except with ess_ext,
-#'       which uses c(0.1, 0.1); a fit meant to target the same posterior as an
-#'       ess_ext fit must pass the same sigma2_prior.}
-#'     \item{ess_ext}{Non-grouped transfer models with sampler = 'ESS': TRUE or
-#'       a named list enabling the extended ESS sampler in EB and the main MCMC
-#'       (see Details). NULL (default) leaves the sampler unchanged.}
+#'     \item{sigma2_prior}{'Gaussian', 'Student-t', 'Quantile' and AFT outcomes:
+#'       shape and scale (a, c) of the inverse-gamma prior on each study's
+#'       squared outcome scale, sigma^2 ~ IG(a, c); c(0.1, 0.1) by default.
+#'       'Gaussian' scales are drawn exactly from IG(a + n / 2, c + RSS / 2); the
+#'       others by log-scale Metropolis-Hastings (proposal standard deviation 0.1)
+#'       with the prior in its ratio. It also applies to the EB stage. c(0, 0)
+#'       restores the update of SSTL 1.4.0 and earlier, whose implied prior is
+#'       p(sigma) proportional to 1 / sigma. Negative-binomial shape, gamma shape
+#'       and beta precision keep their own priors (see Details).}
+#'     \item{ess_ext}{Non-grouped models with sampler = 'ESS' and at least two
+#'       predictors: TRUE (the default there), FALSE for plain ESS, or a named
+#'       list of settings for the extended ESS sampler, which then runs in EB and
+#'       the main MCMC (see Details).}
 #'   }
-#'   For 'Gaussian' and 'Student-t' the outcome scale is the standard deviation
-#'   or scale; for 'Negative-binomial' and 'Gamma' it is the shape, and for
+#'   For 'Gaussian', 'Student-t', 'Quantile' and the AFT families the outcome
+#'   scale is the standard deviation or scale sigma; for 'Negative-binomial' and 'Gamma' it is the shape, and for
 #'   'Beta' the precision. It is fixed at 1 for 'Logistic' and 'Poisson'. EB's
 #'   final state replaces the initial MCMC states when EB is TRUE.
 #' @details AGESS centres and scales each block's ellipse on an adaptive
@@ -90,8 +108,7 @@
 #'   included, so draws differ from ESS for the same seed.
 #'
 #'   Shape and precision parameters are updated by log-scale
-#'   Metropolis-Hastings with proposal standard deviation 0.3 (0.1 for other
-#'   scales and for grouped models). The negative-binomial shape has an
+#'   Metropolis-Hastings with proposal standard deviation 0.3. The negative-binomial shape has an
 #'   inverse-gamma prior with shape 0.4 and scale 0.3; gamma shape and beta
 #'   precision have Gamma(shape = 0.01, rate = 0.01) priors.
 #'
@@ -111,8 +128,13 @@
 #'   coefficients held fixed (asis, TRUE); and with probability ghf_prob (0.1)
 #'   the GHF kernel: a gate refresh given the supports, one joint ESS update of
 #'   all thresholds, and a prior refresh of the full coefficient state when
-#'   every support is empty. Supported families: 'Gaussian', 'Logistic',
-#'   'Poisson' and the AFT families. The added moves, GHF included, hold the
+#'   every support is empty. In target-only models the same moves act on the
+#'   target coefficients alone (no source moves). Every family is supported:
+#'   the working Gaussian approximations use the score and the observed
+#'   information of the log-likelihood (Fisher information for 'Beta';
+#'   q (1 - q) / sigma^2 for 'Quantile'), and the moves condition on the
+#'   current Student-t df, shapes, precisions and outcome scales, which keep
+#'   their own updates. The added moves, GHF included, hold the
 #'   intercepts fixed; the ESS sweep updates them as in plain ESS and AGESS
 #'   (an elliptical slice step under their N(0, 2^2) prior). With EB = TRUE the
 #'   extension also runs during EB, whose threshold updates are unchanged.
@@ -133,9 +155,9 @@
 #'   residuals from unit-scale predictions.
 #'
 #'   Outcome scales are estimated with the inverse-gamma prior sigma2_prior
-#'   (default IG(0.1, 0.1)) unless fix_sigma = TRUE (main MCMC only; EB always
-#'   estimates them). For 'Gaussian' outcomes GHF then integrates each sigma^2
-#'   out and redraws it afterwards, the construction under which the uniform
+#'   (default IG(0.1, 0.1)) unless fix_sigma = TRUE (transfer models, main MCMC only; EB always
+#'   estimates them). For 'Gaussian' outcomes with a positive sigma2_prior GHF
+#'   then integrates each sigma^2 out and redraws it afterwards, the construction under which the uniform
 #'   ergodicity result for fixed noise extends to estimated noise (shown for
 #'   hard gates and intercept = FALSE; the same argument applies to the ReLU
 #'   selector). With intercept = TRUE, GHF in every family conditions on the
@@ -176,8 +198,8 @@
 SSTL <- function(X, Y, X_s=list(), Y_s=list(), group_map=NULL,
                  family="Gaussian", EB=FALSE, N=5000, burn=floor(N / 2),
                  lambda=NULL, lambda_s=NULL, C=NULL, C_s=NULL, log=TRUE,
-                 intercept=TRUE, slab="exp", df=4,
-                 EB_control=list(), verbose=1, sampler="AGESS", ...) {
+                 intercept=TRUE, slab="exp", df=4, quantile_level=0.5,
+                 EB_control=list(), verbose=1, sampler=NULL, ...) {
   X <- as_double_matrix(X)
   Y <- as.numeric(Y)
   X_s <- lapply(X_s, as_double_matrix)
@@ -190,8 +212,6 @@ SSTL <- function(X, Y, X_s=list(), Y_s=list(), group_map=NULL,
   }
   if (any(vapply(X_s, ncol, numeric(1)) != p)) stop("Source design matrices must have the same columns as X.")
   if (length(N) != 1 || !is.finite(N) || N < 1 || N != floor(N)) stop("N must be a positive integer.")
-  sampler <- toupper(sampler)
-  if (length(sampler) != 1 || !sampler %in% c("AGESS", "ESS")) stop("sampler must be 'AGESS' or 'ESS'.")
   if (length(burn) != 1 || !is.finite(burn) || burn < 0 || burn != floor(burn) || burn >= N) {
     stop("burn must be a nonnegative integer smaller than N.")
   }
@@ -203,11 +223,13 @@ SSTL <- function(X, Y, X_s=list(), Y_s=list(), group_map=NULL,
   transfer <- S > 0 || grouped
   aft <- tolower(family) %in% c("weibull", "lognormal", "loglogistic")
   model <- if (grouped) "Group TL" else if (transfer) "TL" else "TO"
+  sampler <- if (is.null(sampler)) (if (grouped) "AGESS" else "ESS") else toupper(sampler)
+  if (length(sampler) != 1 || !sampler %in% c("AGESS", "ESS")) stop("sampler must be 'AGESS' or 'ESS'.")
 
   fam_map <- if (aft) c("weibull" = 1, "loglogistic" = 2, "lognormal" = 3)
              else c("gaussian" = 1, "logistic" = 2, "student-t" = 3, "poisson" = 4,
-                    "negative-binomial" = 5, "gamma" = 6, "beta" = 7)
-  if (grouped && !aft) fam_map <- fam_map[1:4]
+                    "negative-binomial" = 5, "gamma" = 6, "beta" = 7, "quantile" = 8)
+  if (grouped && !aft) fam_map <- fam_map[c(1:4, 8)]
   fam_code <- unname(fam_map[tolower(family)])
   if (is.na(fam_code)) {
     stop("family must be one of ", paste0("'", c(names(fam_map), if (!aft) c("weibull", "lognormal", "loglogistic")),
@@ -242,6 +264,12 @@ SSTL <- function(X, Y, X_s=list(), Y_s=list(), group_map=NULL,
     if (fam_code == 3 && (length(df) != 1 || !is.finite(df) || df <= 0)) {
       stop("df must be a positive number for 'Student-t'.")
     }
+    if (fam_code == 8) {
+      if (length(quantile_level) != 1 || !is.finite(quantile_level) || quantile_level <= 0 || quantile_level >= 1) {
+        stop("quantile_level must be a number strictly between 0 and 1.")
+      }
+      df <- quantile_level # the compiled code passes the quantile level in the slot of the Student-t df
+    }
   }
   if (grouped) {
     group_map <- as.integer(group_map)
@@ -250,10 +278,9 @@ SSTL <- function(X, Y, X_s=list(), Y_s=list(), group_map=NULL,
 
   # ---- sampler options passed through ...
   opts <- list(...)
-  allowed <- c("S.max", "block_size", "debug",
-               if (transfer) c("bt.c", "bs.c", "xi", "xi_s", "sig_T", "sig_s", "b0_T", "b0_s", "fix_sigma",
-                               "sigma2_prior", if (!grouped) c("xi_prior", "ess_ext"))
-               else c("b.c", "sd.0", "xi", "sd_y", "b0"))
+  allowed <- c("S.max", "block_size", "debug", "sigma2_prior", "ess_ext", "tau_prior",
+               if (transfer) c("bt.c", "bs.c", "xi", "xi_s", "sig_T", "sig_s", "b0_T", "b0_s", "fix_sigma", if (!grouped) "xi_prior")
+               else c("b.c", "sd.0", "xi", "sd_y", "b0", "xi_prior"))
   if (length(opts) && (is.null(names(opts)) || any(!names(opts) %in% allowed))) {
     bad <- if (is.null(names(opts))) "(unnamed)" else setdiff(names(opts), allowed)
     stop("Unknown sampler argument(s) for the ", model, " model: ", paste(bad, collapse = ", "),
@@ -264,13 +291,27 @@ SSTL <- function(X, Y, X_s=list(), Y_s=list(), group_map=NULL,
   mcmc <- list(N = N, S.max = opt("S.max", if (transfer) 500 else 100),
                block_size = opt("block_size", 1), debug = isTRUE(opt("debug", FALSE)),
                xi_prior = opt("xi_prior", 1), agess = sampler == "AGESS", fix_sigma = isTRUE(opt("fix_sigma", FALSE)))
-  s2p <- opts$sigma2_prior
-  if (!is.null(s2p)) {
-    if (!is.numeric(s2p) || length(s2p) != 2 || any(!is.finite(s2p) | s2p <= 0)) {
-      stop("sigma2_prior must be two positive numbers: the shape and scale of the inverse-gamma prior on sigma^2.")
-    }
-    if (!aft && !fam_code %in% c(1, 3)) stop("sigma2_prior applies to 'Gaussian', 'Student-t' and the AFT families.")
+  # Slab scales: half-normal priors (tau = |xi|); target-only models can keep the log-normal prior of
+  # SSTL <= 1.4.0 (tau = exp(xi), xi ~ N(0, 2^2))
+  tau_prior <- opt("tau_prior", "half-normal")
+  if (!identical(tau_prior, "half-normal") && !(identical(tau_prior, "lognormal") && !transfer)) {
+    stop("tau_prior must be 'half-normal'", if (!transfer) " or 'lognormal'", ".")
   }
+  mcmc$log_tau <- tau_prior == "lognormal"
+  if (mcmc$log_tau && !is.null(opts$xi_prior)) stop("xi_prior applies to the half-normal slab-scale prior only.")
+  if (!grouped && (length(mcmc$xi_prior) != 1 || !is.finite(mcmc$xi_prior) || mcmc$xi_prior <= 0)) {
+    stop("xi_prior must be a positive number.")
+  }
+  # sigma^2 ~ IG(a, c) on the outcome scale; c(0, 0) is the historical p(sigma) proportional to 1 / sigma
+  has_noise <- aft || fam_code %in% c(1, 3, 8)
+  s2p <- opts$sigma2_prior
+  if (is.null(s2p)) s2p <- if (has_noise) c(0.1, 0.1) else c(0, 0)
+  if (!is.numeric(s2p) || length(s2p) != 2 || any(!is.finite(s2p) | s2p < 0) || xor(s2p[1] > 0, s2p[2] > 0)) {
+    stop("sigma2_prior must be two positive numbers, the shape and scale of the inverse-gamma prior on sigma^2, ",
+         "or c(0, 0) for the historical prior p(sigma) proportional to 1 / sigma.")
+  }
+  if (!has_noise && any(s2p > 0)) stop("sigma2_prior applies to 'Gaussian', 'Student-t', 'Quantile' and the AFT families.")
+  mcmc$sigma2_prior <- as.numeric(s2p)
 
   # ---- EB settings
   eb <- NULL
@@ -314,7 +355,7 @@ SSTL <- function(X, Y, X_s=list(), Y_s=list(), group_map=NULL,
       if (length(st$bt.c) != d || length(st$xi_s) != S || length(st$sig_s) != S || length(st$b0_s) != S) {
         stop("Initial states have the wrong length for this model.")
       }
-      if (!aft && fam_code %in% 5:7 && (!is.finite(st$sig_T) || st$sig_T <= 0 || any(!is.finite(st$sig_s) | st$sig_s <= 0))) {
+      if (!no_scale && (!is.finite(st$sig_T) || st$sig_T <= 0 || any(!is.finite(st$sig_s) | st$sig_s <= 0))) {
         stop("sig_T and each element of sig_s must be positive; sig_s needs one value per source.")
       }
       st
@@ -324,126 +365,6 @@ SSTL <- function(X, Y, X_s=list(), Y_s=list(), group_map=NULL,
       eb$init <- draw_init_tl(opts[c("b0_T", "b0_s")])
       list(b0_T = opt("b0_T", 0), b0_s = opt("b0_s", rep(0, S)))
     } else draw_init_tl(opts)
-
-    # ---- extended ESS sampler
-    ext <- opts$ess_ext
-    if (!is.null(ext)) {
-      if (isTRUE(ext)) ext <- list()
-      if (!is.list(ext) || (length(ext) && (is.null(names(ext)) || any(names(ext) == "")))) {
-        stop("ess_ext must be TRUE or a named list.")
-      }
-      if (sampler != "ESS" || S == 0 || p < 2) {
-        stop("ess_ext requires sampler = 'ESS', at least one source and at least two predictors.")
-      }
-      st0 <- if (EB) eb$init else init # the state the first stage starts from
-      if (any(!is.finite(c(lambda, lambda_s)) | c(lambda, lambda_s) <= 0) || mcmc$S.max < 1 || (EB && eb$S.max < 1)) {
-        stop("ess_ext requires finite positive lambda and lambda_s, and S.max of at least 1.")
-      }
-      if (any(c(st0$xi, st0$xi_s) == 0) || !is.finite(mcmc$xi_prior) || mcmc$xi_prior <= 0) {
-        stop("ess_ext requires nonzero initial xi and xi_s and a positive xi_prior.")
-      }
-      if (!aft && !fam_code %in% c(1, 2, 4)) stop("ess_ext supports 'Gaussian', 'Logistic', 'Poisson' and the AFT families.")
-      relu <- slab_code %in% 1:2
-      defaults <- list(direct_inactive = TRUE, factor_reps = if (relu) 6 else 4, pair_prob = 0.8, quad_prob = 0,
-                       source_pair_reps = if (relu) 1 else 0, exchange_reps = if (relu) 12 else 0, asis = TRUE,
-                       ghf_prob = 0.1, t_weight = 0.2, working_sd = if (relu) 2 else 3,
-                       irls_iter = 3, mask_correction = TRUE, outer_ess = TRUE,
-                       single_weights = NULL, pairs = NULL, pair_weights = NULL, quads = NULL, quad_weights = NULL,
-                       source_pair_weights = NULL)
-      bad <- setdiff(names(ext), names(defaults))
-      if (length(bad)) stop("Unknown ess_ext setting(s): ", paste(bad, collapse = ", "), ".")
-      ext <- utils::modifyList(defaults, ext)
-      for (nm in c("direct_inactive", "asis", "mask_correction", "outer_ess")) {
-        if (!is.logical(ext[[nm]]) || length(ext[[nm]]) != 1 || is.na(ext[[nm]])) stop("ess_ext$", nm, " must be TRUE or FALSE.")
-      }
-      for (nm in c("factor_reps", "source_pair_reps", "exchange_reps", "irls_iter")) {
-        if (length(ext[[nm]]) != 1 || !is.finite(ext[[nm]]) || ext[[nm]] < 0 || ext[[nm]] != floor(ext[[nm]])) {
-          stop("ess_ext$", nm, " must be a nonnegative integer.")
-        }
-      }
-      for (nm in c("pair_prob", "quad_prob", "ghf_prob", "t_weight")) {
-        if (length(ext[[nm]]) != 1 || !is.finite(ext[[nm]]) || ext[[nm]] < 0 || ext[[nm]] > 1) {
-          stop("ess_ext$", nm, " must be a probability.")
-        }
-      }
-      if (length(ext$working_sd) != 1 || !is.finite(ext$working_sd) || ext$working_sd <= 0) stop("ess_ext$working_sd must be positive.")
-      if (ext$irls_iter < 1) stop("ess_ext$irls_iter must be at least 1.")
-      if (!ext$outer_ess && (EB || intercept || !(no_scale || mcmc$fix_sigma))) {
-        stop("ess_ext$outer_ess = FALSE requires EB = FALSE, intercept = FALSE and fixed outcome scales (fix_sigma = TRUE).")
-      }
-
-      # Fixed block selectors: correlation-graph neighbours, 20% uniform and 80% on blocks
-      # touching the union of the supports of a starting state
-      focus <- function(touch) 0.2 / length(touch) + 0.8 * if (any(touch)) touch / sum(touch) else rep(1 / length(touch), length(touch))
-      R_xx <- stats::cor(do.call(rbind, c(list(X), X_s)))
-      R_abs <- abs(R_xx)
-      diag(R_abs) <- -1
-      nb <- t(apply(R_abs, 1, order, decreasing = TRUE))
-      pairs <- if (!is.null(ext$pairs)) ext$pairs
-               else if (relu) unique(t(apply(do.call(rbind, lapply(seq_len(min(2, p - 1)), function(q) cbind(seq_len(p), nb[, q]))),
-                                             1, sort)))
-               else unique(t(apply(cbind(seq_len(p), nb[, 1]), 1, sort)))
-      if (!is.matrix(pairs) || ncol(pairs) != 2 || any(!pairs %in% seq_len(p)) || any(pairs[, 1] == pairs[, 2])) {
-        stop("ess_ext$pairs must be a two-column matrix of distinct predictor indices.")
-      }
-      quads <- if (!is.null(ext$quads)) ext$quads
-               else if (p >= 4) unique(t(apply(cbind(seq_len(p), nb[, 1:3]), 1, sort)))
-               else matrix(0, 0, 4)
-      if (!is.matrix(quads) || ncol(quads) != 4 || any(!quads %in% seq_len(p)) ||
-          any(apply(quads, 1, anyDuplicated) > 0)) {
-        stop("ess_ext$quads must be a four-column matrix of distinct predictor indices.")
-      }
-      if (ext$quad_prob > 0 && nrow(quads) == 0) stop("ess_ext$quad_prob > 0 needs at least four predictors.")
-      touch <- function(blocks, u) rowSums(matrix(u[blocks], nrow = nrow(blocks))) > 0
-      # Cumulative block weights from the supports of state B0 (latent vectors of the target and
-      # each source, one per column) under thresholds lam. Used for the starting state and, with
-      # EB, again for EB's final state before the main MCMC.
-      ext_weights <- function(B0, lam) {
-        thr <- qnorm(pnorm(B0[2 * p + 1, ], log.p = TRUE) / lam, log.p = TRUE)
-        active <- sweep(B0[p + seq_len(p), , drop = FALSE], 2, thr, ">")
-        U <- rowSums(active) > 0
-        w <- list(single = if (is.null(ext$single_weights)) focus(U) else ext$single_weights)
-        if (length(w$single) != p) stop("ess_ext$single_weights needs one value per predictor.")
-        w$pair <- ext$pair_weights
-        if (is.null(w$pair) && relu) {
-          # each predictor keeps half of its single weight and passes a quarter to each of its (up to)
-          # two most correlated predictors; a pair's weight is the sum of its two smoothed weights
-          k <- seq_len(min(2, p - 1))
-          sm <- 0.5 * w$single + 0.25 * tapply(rep(w$single, length(k)), factor(nb[, k], levels = seq_len(p)), sum, default = 0)
-          w$pair <- sm[pairs[, 1]] + sm[pairs[, 2]]
-        }
-        if (is.null(w$pair)) w$pair <- focus(touch(pairs, U))
-        w$quad <- if (is.null(ext$quad_weights)) (if (nrow(quads)) focus(touch(quads, U)) else numeric(0))
-                  else ext$quad_weights
-        spw <- if (is.null(ext$source_pair_weights)) {
-          vapply(seq_len(S), function(s) focus(touch(pairs, active[, 1] | active[, s + 1])), numeric(nrow(pairs)))
-        } else ext$source_pair_weights
-        spw <- matrix(spw, nrow = nrow(pairs))
-        if (length(w$single) != p || length(w$pair) != nrow(pairs) || length(w$quad) != nrow(quads) || ncol(spw) != S ||
-            any(!is.finite(unlist(w)) | unlist(w) < 0) || any(!is.finite(spw) | spw < 0) ||
-            sum(w$single) <= 0 || sum(w$pair) <= 0 || any(colSums(spw) <= 0) || (nrow(quads) && sum(w$quad) <= 0)) {
-          stop("ess_ext weights need nonnegative finite values with positive totals: single_weights of length p, ",
-               "pair_weights and source_pair_weights (one column per source) with one row per pair, quad_weights per quad.")
-        }
-        list(single_cw = cumsum(w$single), pair_cw = cumsum(w$pair), quad_cw = cumsum(w$quad),
-             source_pair_cw = matrix(apply(spw, 2, cumsum), nrow = nrow(pairs)))
-      }
-      pair_sign <- sign(R_xx[pairs])
-      if (anyNA(pair_sign)) stop("ess_ext pairs must not involve a predictor that is constant in the stacked design.")
-      mcmc$ext <- c(ext[c("direct_inactive", "factor_reps", "pair_prob", "quad_prob", "source_pair_reps",
-                          "exchange_reps", "asis", "ghf_prob", "t_weight", "working_sd", "irls_iter",
-                          "mask_correction", "outer_ess")],
-                    list(pairs = pairs - 1, pair_sign = ifelse(pair_sign < 0, -1, 1), quads = quads - 1),
-                    ext_weights(cbind(st0$bt.c, st0$bs.c), c(lambda, lambda_s)),
-                    if (EB) list(reweight = ext_weights))
-      if (is.null(s2p) && !no_scale) s2p <- c(0.1, 0.1)
-    }
-    mcmc$sigma2_prior <- if (is.null(s2p)) c(0, 0) else as.numeric(s2p)
-
-    fit <- sstl_fit_tl(X, Y, if (aft) C else numeric(0), X_s, Y_s, C_s,
-                       if (grouped) group_map else NULL,
-                       fam_code, aft, df, slab_code, intercept, lambda, as.numeric(lambda_s),
-                       init, mcmc, eb, paste0(model, ", ", family), verbose, getOption("width"))
   } else {
     sd0 <- opt("sd.0", rep(1, 2 * p + 1))
     draw_init_to <- function(user, sd0) {
@@ -452,8 +373,8 @@ SSTL <- function(X, Y, X_s=list(), Y_s=list(), group_map=NULL,
                  sd_y = if (no_scale || is.null(user$sd_y)) 1 else user$sd_y,
                  b0 = if (is.null(user$b0)) 0 else user$b0, sd.0 = sd0)
       if (length(st$b.c) != 2 * p + 1 || length(st$sd.0) != 2 * p + 1) stop("b.c and sd.0 need 2p + 1 values.")
-      if (!aft && fam_code %in% 5:7 && (length(st$sd_y) != 1 || !is.finite(st$sd_y) || st$sd_y <= 0)) {
-        stop("sd_y must be a positive number for shape/precision.")
+      if (!no_scale && (length(st$sd_y) != 1 || !is.finite(st$sd_y) || st$sd_y <= 0)) {
+        stop("sd_y must be a positive number.")
       }
       st
     }
@@ -461,8 +382,138 @@ SSTL <- function(X, Y, X_s=list(), Y_s=list(), group_map=NULL,
       eb$init <- draw_init_to(opts["b0"], rep(1, 2 * p + 1))
       list(b0 = opt("b0", 0), sd.0 = sd0)
     } else draw_init_to(opts, sd0)
-    fit <- sstl_fit_to(X, Y, C, fam_code, aft, df, slab_code, intercept, lambda,
-                       init, mcmc, eb, paste0(model, ", ", family), verbose, getOption("width"))
+  }
+
+  # ---- extended ESS sampler: on by default for non-grouped models with the ESS sweep
+  ext <- opts$ess_ext
+  if (is.null(ext)) ext <- sampler == "ESS" && !grouped && p >= 2
+  if (isTRUE(ext)) ext <- list()
+  if (isFALSE(ext)) ext <- NULL
+  if (!is.null(ext)) {
+    if (!is.list(ext) || (length(ext) && (is.null(names(ext)) || any(names(ext) == "")))) {
+      stop("ess_ext must be TRUE, FALSE or a named list.")
+    }
+    if (sampler != "ESS" || grouped || p < 2) {
+      stop("ess_ext requires sampler = 'ESS', a non-grouped model and at least two predictors.")
+    }
+    st0 <- if (EB) eb$init else init # the state the first stage starts from
+    if (any(!is.finite(c(lambda, lambda_s)) | c(lambda, lambda_s) <= 0) || mcmc$S.max < 1 || (EB && eb$S.max < 1)) {
+      stop("ess_ext requires finite positive lambda and lambda_s, and S.max of at least 1.")
+    }
+    if (transfer && any(c(st0$xi, st0$xi_s) == 0)) {
+      stop("ess_ext requires nonzero initial xi and xi_s.")
+    }
+    if (!transfer && !mcmc$log_tau && st0$xi == 0) stop("ess_ext requires a nonzero initial xi.")
+    if (!transfer && any(init$sd.0 != 1)) {
+      stop("ess_ext requires the default sd.0 (standard normal latent priors); use ess_ext = FALSE for other values.")
+    }
+    relu <- slab_code %in% 1:2
+    defaults <- list(direct_inactive = TRUE, factor_reps = if (relu) 6 else 4, pair_prob = 0.8, quad_prob = 0,
+                     source_pair_reps = if (relu) 1 else 0, exchange_reps = if (relu) 12 else 0, asis = TRUE,
+                     ghf_prob = 0.1, t_weight = 0.2, working_sd = if (relu) 2 else 3,
+                     irls_iter = 3, mask_correction = TRUE, outer_ess = TRUE,
+                     single_weights = NULL, pairs = NULL, pair_weights = NULL, quads = NULL, quad_weights = NULL,
+                     source_pair_weights = NULL)
+    bad <- setdiff(names(ext), names(defaults))
+    if (length(bad)) stop("Unknown ess_ext setting(s): ", paste(bad, collapse = ", "), ".")
+    ext <- utils::modifyList(defaults, ext)
+    for (nm in c("direct_inactive", "asis", "mask_correction", "outer_ess")) {
+      if (!is.logical(ext[[nm]]) || length(ext[[nm]]) != 1 || is.na(ext[[nm]])) stop("ess_ext$", nm, " must be TRUE or FALSE.")
+    }
+    for (nm in c("factor_reps", "source_pair_reps", "exchange_reps", "irls_iter")) {
+      if (length(ext[[nm]]) != 1 || !is.finite(ext[[nm]]) || ext[[nm]] < 0 || ext[[nm]] != floor(ext[[nm]])) {
+        stop("ess_ext$", nm, " must be a nonnegative integer.")
+      }
+    }
+    for (nm in c("pair_prob", "quad_prob", "ghf_prob", "t_weight")) {
+      if (length(ext[[nm]]) != 1 || !is.finite(ext[[nm]]) || ext[[nm]] < 0 || ext[[nm]] > 1) {
+        stop("ess_ext$", nm, " must be a probability.")
+      }
+    }
+    if (length(ext$working_sd) != 1 || !is.finite(ext$working_sd) || ext$working_sd <= 0) stop("ess_ext$working_sd must be positive.")
+    if (ext$irls_iter < 1) stop("ess_ext$irls_iter must be at least 1.")
+    if (!ext$outer_ess && (EB || intercept || !(no_scale || mcmc$fix_sigma))) {
+      stop("ess_ext$outer_ess = FALSE requires EB = FALSE, intercept = FALSE and fixed outcome scales ",
+           "('Logistic' or 'Poisson', or fix_sigma = TRUE in transfer models).")
+    }
+
+    # Fixed block selectors: correlation-graph neighbours, 20% uniform and 80% on blocks
+    # touching the union of the supports of a starting state
+    focus <- function(touch) 0.2 / length(touch) + 0.8 * if (any(touch)) touch / sum(touch) else rep(1 / length(touch), length(touch))
+    R_xx <- stats::cor(do.call(rbind, c(list(X), X_s)))
+    R_xx[is.na(R_xx)] <- 0 # a constant predictor counts as uncorrelated with every other one
+    R_abs <- abs(R_xx)
+    diag(R_abs) <- -1
+    nb <- t(apply(R_abs, 1, order, decreasing = TRUE))
+    pairs <- if (!is.null(ext$pairs)) ext$pairs
+             else if (relu) unique(t(apply(do.call(rbind, lapply(seq_len(min(2, p - 1)), function(q) cbind(seq_len(p), nb[, q]))),
+                                           1, sort)))
+             else unique(t(apply(cbind(seq_len(p), nb[, 1]), 1, sort)))
+    if (!is.matrix(pairs) || ncol(pairs) != 2 || any(!pairs %in% seq_len(p)) || any(pairs[, 1] == pairs[, 2])) {
+      stop("ess_ext$pairs must be a two-column matrix of distinct predictor indices.")
+    }
+    quads <- if (!is.null(ext$quads)) ext$quads
+             else if (p >= 4) unique(t(apply(cbind(seq_len(p), nb[, 1:3]), 1, sort)))
+             else matrix(0, 0, 4)
+    if (!is.matrix(quads) || ncol(quads) != 4 || any(!quads %in% seq_len(p)) ||
+        any(apply(quads, 1, anyDuplicated) > 0)) {
+      stop("ess_ext$quads must be a four-column matrix of distinct predictor indices.")
+    }
+    if (ext$quad_prob > 0 && nrow(quads) == 0) stop("ess_ext$quad_prob > 0 needs at least four predictors.")
+    touch <- function(blocks, u) rowSums(matrix(u[blocks], nrow = nrow(blocks))) > 0
+    # Cumulative block weights from the supports of state B0 (latent vectors of the target and
+    # each source, one per column) under thresholds lam. Used for the starting state and, with
+    # EB, again for EB's final state before the main MCMC.
+    ext_weights <- function(B0, lam) {
+      thr <- qnorm(pnorm(B0[2 * p + 1, ], log.p = TRUE) / lam, log.p = TRUE)
+      active <- sweep(B0[p + seq_len(p), , drop = FALSE], 2, thr, ">")
+      U <- rowSums(active) > 0
+      w <- list(single = if (is.null(ext$single_weights)) focus(U) else ext$single_weights)
+      if (length(w$single) != p) stop("ess_ext$single_weights needs one value per predictor.")
+      w$pair <- ext$pair_weights
+      if (is.null(w$pair) && relu) {
+        # each predictor keeps half of its single weight and passes a quarter to each of its (up to)
+        # two most correlated predictors; a pair's weight is the sum of its two smoothed weights
+        k <- seq_len(min(2, p - 1))
+        sm <- 0.5 * w$single + 0.25 * tapply(rep(w$single, length(k)), factor(nb[, k], levels = seq_len(p)), sum, default = 0)
+        w$pair <- sm[pairs[, 1]] + sm[pairs[, 2]]
+      }
+      if (is.null(w$pair)) w$pair <- focus(touch(pairs, U))
+      w$quad <- if (is.null(ext$quad_weights)) (if (nrow(quads)) focus(touch(quads, U)) else numeric(0))
+                else ext$quad_weights
+      spw <- if (is.null(ext$source_pair_weights)) {
+        vapply(seq_len(S), function(s) focus(touch(pairs, active[, 1] | active[, s + 1])), numeric(nrow(pairs)))
+      } else ext$source_pair_weights
+      if (!is.null(ext$source_pair_weights) && (S == 0 || length(spw) != nrow(pairs) * S)) {
+        stop("ess_ext$source_pair_weights needs one row per pair and one column per source (transfer models only).")
+      }
+      spw <- matrix(spw, nrow = nrow(pairs), ncol = S)
+      if (length(w$single) != p || length(w$pair) != nrow(pairs) || length(w$quad) != nrow(quads) ||
+          any(!is.finite(unlist(w)) | unlist(w) < 0) || any(!is.finite(spw) | spw < 0) ||
+          sum(w$single) <= 0 || sum(w$pair) <= 0 || any(colSums(spw) <= 0) || (nrow(quads) && sum(w$quad) <= 0)) {
+        stop("ess_ext weights need nonnegative finite values with positive totals: single_weights of length p, ",
+             "pair_weights and source_pair_weights (one column per source) with one row per pair, quad_weights per quad.")
+      }
+      list(single_cw = cumsum(w$single), pair_cw = cumsum(w$pair), quad_cw = cumsum(w$quad),
+           source_pair_cw = if (S > 0) matrix(apply(spw, 2, cumsum), nrow = nrow(pairs)) else matrix(0, nrow(pairs), 0))
+    }
+    pair_sign <- sign(R_xx[pairs])
+    mcmc$ext <- c(ext[c("direct_inactive", "factor_reps", "pair_prob", "quad_prob", "source_pair_reps",
+                        "exchange_reps", "asis", "ghf_prob", "t_weight", "working_sd", "irls_iter",
+                        "mask_correction", "outer_ess")],
+                  list(pairs = pairs - 1, pair_sign = ifelse(pair_sign < 0, -1, 1), quads = quads - 1),
+                  ext_weights(if (transfer) cbind(st0$bt.c, st0$bs.c) else cbind(st0$b.c), c(lambda, lambda_s)),
+                  if (EB) list(reweight = ext_weights))
+  }
+
+  fit <- if (transfer) {
+    sstl_fit_tl(X, Y, if (aft) C else numeric(0), X_s, Y_s, C_s,
+                if (grouped) group_map else NULL,
+                fam_code, aft, df, slab_code, intercept, lambda, as.numeric(lambda_s),
+                init, mcmc, eb, paste0(model, ", ", family), verbose, getOption("width"))
+  } else {
+    sstl_fit_to(X, Y, C, fam_code, aft, df, slab_code, intercept, lambda,
+                init, mcmc, eb, paste0(model, ", ", family), verbose, getOption("width"))
   }
 
   eb_fit <- fit$EB
@@ -498,5 +549,8 @@ check_glm_response <- function(fam_code, ys) {
   }
   if (fam_code == 7 && bad(function(y) !is.finite(y) | y <= 0 | y >= 1)) {
     stop("Target and source responses must contain only values strictly between 0 and 1 for 'Beta'.")
+  }
+  if (fam_code == 8 && bad(function(y) !is.finite(y))) {
+    stop("Target and source responses must be finite for 'Quantile'.")
   }
 }

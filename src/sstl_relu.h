@@ -119,7 +119,7 @@ inline int factor_move_relu(const Model& M, const Settings& E, std::vector<Study
   for (int j = 0; j < J; ++j) {
     if (!joint && j != 0 && j != src) continue;
     const double* b = st[j].b;
-    double tau = std::abs(*st[j].xi);
+    double tau = st[j].tau();
     thr[j] = threshold_from_a0(b[2 * p], st[j].lambda);
     loff[j] = R::pnorm(thr[j], 0.0, 1.0, 1, 1);
     lon[j] = R::pnorm(thr[j], 0.0, 1.0, 0, 1);
@@ -285,7 +285,7 @@ inline bool exchange(const Model& M, std::vector<Study>& st, arma::uword i, arma
   std::vector<double> ci(J), ck(J);
   for (int j = 0; j < J; ++j) {
     const double* b = st[j].b;
-    double thr = threshold_from_a0(b[2 * p], st[j].lambda), tau = std::abs(*st[j].xi);
+    double thr = threshold_from_a0(b[2 * p], st[j].lambda), tau = st[j].tau();
     ci[j] = calc_scalar_beta(b[i], b[p + i], thr, tau, M.slab);
     ck[j] = calc_scalar_beta(b[k], b[p + k], thr, tau, M.slab);
   }
@@ -316,14 +316,15 @@ inline bool exchange(const Model& M, std::vector<Study>& st, arma::uword i, arma
 //  1. each active radius r = |w| on z = log r, target z - e^{2z}/2 - log g(e^z) - (psi + |c| / (tau g(e^z)))^2 / 2,
 //     then w = sign(w) r and a = psi + |c| / (tau g(r)); inactive weights from N(0, 1);
 //  2. t = log tau, with d_i = |c_i| / g(r_i) over the s active coordinates:
-//     -e^{2t} / (2 s_tau^2) + (1 - s) t - psi e^{-t} sum d_i - e^{-2t} sum d_i^2 / 2, then a sign for xi;
+//     -e^{2t} / (2 s_tau^2) + (1 - s) t - psi e^{-t} sum d_i - e^{-2t} sum d_i^2 / 2, then a sign for xi
+//     (tau = |xi|); with tau = exp(xi) the prior term is -t^2 / (2 s_tau^2) and the linear term -s t;
 //  3. psi: -(s + 1) psi^2 / 2 - psi sum (a_i - psi) + (lambda + p - s - 1) log Phi(psi), stored as
 //     a0 = Phi^{-1}(Phi(psi)^lambda); active gates keep their excess, inactive gates are drawn below psi.
 // Each step is a slice update of the stated conditional, so the coefficients never change.
 inline void interweave_relu(const Model& M, Study& st) {
   int p = M.p;
   double* b = st.b;
-  double thr = threshold_from_a0(b[2 * p], st.lambda), tau = std::abs(*st.xi);
+  double thr = threshold_from_a0(b[2 * p], st.lambda), tau = st.tau();
   std::vector<int> A;
   for (int i = 0; i < p; ++i) {
     if (!(b[p + i] > thr)) {
@@ -357,14 +358,16 @@ inline void interweave_relu(const Model& M, Study& st) {
   auto logf_t = [&](double t) {
     double e = std::exp(-t);
     if (s > 0 && !(gate_ok(thr, dmin * e) && gate_ok(thr, dmax * e))) return R_NegInf;
+    if (st.log_tau) return -0.5 * t * t / (st.s_tau * st.s_tau) - s * t - thr * e * d1 - 0.5 * e * e * d2;
     return -0.5 * std::exp(2.0 * t) / (st.s_tau * st.s_tau) + (1.0 - s) * t - thr * e * d1 - 0.5 * e * e * d2;
   };
-  double tau_new = std::exp(slice1(logf_t, std::log(tau)));
+  double t_new = slice1(logf_t, std::log(tau)), tau_new = std::exp(t_new);
   for (int q = 0; q < s; ++q) {
     b[p + A[q]] = thr + d[q] / tau_new;
     check_gate(b[p + A[q]], thr, true, "ReLU scale interweaving");
   }
-  *st.xi = (R::runif(0.0, 1.0) < 0.5 ? 1.0 : -1.0) * tau_new;
+  if (st.log_tau) *st.xi = t_new;
+  else *st.xi = (R::runif(0.0, 1.0) < 0.5 ? 1.0 : -1.0) * tau_new;
 
   // Threshold
   std::vector<double> ex(s);
@@ -412,7 +415,7 @@ inline void ghf_relu(const Model& M, Settings& E, std::vector<Study>& st) {
   double ll = 0.0;
   for (int j = 0; j < J; ++j) {
     const double* b = st[j].b;
-    double lam = st[j].lambda, thr = threshold_from_a0(b[2 * p], lam), tau = std::abs(*st[j].xi);
+    double lam = st[j].lambda, thr = threshold_from_a0(b[2 * p], lam), tau = st[j].tau();
     act[j] = support(b, p, lam);
     int s = 0;
     for (int i = 0; i < p; ++i) s += act[j][i];
@@ -614,6 +617,36 @@ arma::vec scale_sources_stable(Chain& ch, double sd_0, LLS& ll_S) {
     }
     if (ll_prop > log_y) {
       for (int s = 0; s < S; ++s) ch.resid_S[s].swap(rS[s]);
+      return xi_prop;
+    }
+    if (theta < 0) theta_min = theta;
+    else theta_max = theta;
+    theta = R::runif(theta_min, theta_max);
+  }
+  return xi;
+}
+
+// The ESS update of the target-only slab-scale shadow xi (prior N(0, sd_0^2), at most 20 proposals
+// before keeping the current value, as in update_scale_general / update_scale_aft), with residuals
+// evaluated from the unit-scale prediction as in scale_target_stable. tau = |xi|, or exp(xi) when
+// ch.log_tau.
+template <class Chain, class LL>
+double scale_to_stable(Chain& ch, double sd_0, LL& ll) {
+  int p = ch.p();
+  arma::vec c1 = get_beta(ch.b.subvec(0, p - 1), ch.b.subvec(p, 2 * p - 1), 1.0, ch.b(2 * p), ch.lambda, ch.slab);
+  arma::uvec nz = arma::find(c1 != 0.0);
+  arma::vec z = ch.X.cols(nz) * c1.elem(nz), Yb = ch.Y - ch.b0;
+  double xi = ch.xi;
+  ch.resid = Yb - ch.tau() * z;
+  double nu = R::rnorm(0.0, sd_0);
+  double log_y = ll(ch.resid) + std::log(R::runif(0.0, 1.0));
+  double theta = R::runif(0.0, 2.0 * M_PI), theta_min = theta - 2.0 * M_PI, theta_max = theta;
+  arma::vec r;
+  for (int iter = 0; iter < 20; ++iter) {
+    double xi_prop = xi * std::cos(theta) + nu * std::sin(theta);
+    r = Yb - (ch.log_tau ? std::exp(xi_prop) : std::abs(xi_prop)) * z;
+    if (ll(r) > log_y) {
+      ch.resid.swap(r);
       return xi_prop;
     }
     if (theta < 0) theta_min = theta;

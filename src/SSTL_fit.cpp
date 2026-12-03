@@ -14,7 +14,9 @@ using namespace arma;
 // Each chain runs the Gibbs sweep of the former R samplers (same update order
 // and settings); EB (burn-in, MCEM warm start, SAEM with Polyak averaging)
 // runs the same chains in blocks. The latent coefficient blocks are updated by
-// AGESS (sstl_agess.h) or, with sampler = "ESS", by plain ESS.
+// AGESS (sstl_agess.h) or, with sampler = "ESS", by ESS, to which the extended
+// moves of sstl_ext.h and sstl_relu.h are added for non-grouped models unless
+// ess_ext = FALSE.
 
 namespace {
 
@@ -106,11 +108,22 @@ struct TOChain {
   double xi, sd_y, b0, lambda;
   vec resid, N_s;
 
+  // Slab scale tau = |xi| with xi ~ N(0, xi_prior^2) (half-normal), or (log_tau, SSTL <= 1.4.0)
+  // tau = exp(xi) with xi ~ N(0, 2^2)
+  bool log_tau = false;
+  double xi_prior = 1.0;
+  double tau() const { return log_tau ? std::exp(xi) : std::abs(xi); }
+
   // AGESS state: one per block, the iteration counter and the AirMCMC schedule
   bool agess = false;
   std::vector<sstl::Adapt> ad;
   int ag_iter = 1, n_j = 2, N_J = 2;
   double one_d_until = 0.0;
+
+  // The sigma^2 ~ IG(ig_a, ig_c) prior on the outcome scale (ig_a = 0: the historical log-scale
+  // update) and the extension of the ESS sweep (sstl_ext.h, sstl_relu.h)
+  double ig_a = 0.0, ig_c = 0.0;
+  sstl::ext::Settings ext;
 
   TOChain(const mat& X_, const vec& Y_, const vec& C_, Family fam_, int slab_, bool intercept_)
     : X(X_), Y(Y_), C(C_), fam(fam_), slab(slab_), intercept(intercept_) {}
@@ -118,7 +131,7 @@ struct TOChain {
   int p() const { return X.n_cols; }
   vec beta() const {
     int p = this->p();
-    return sstl::get_beta(b.subvec(0, p - 1), b.subvec(p, 2 * p - 1), std::exp(xi), b(2 * p), lambda, slab);
+    return sstl::get_beta(b.subvec(0, p - 1), b.subvec(p, 2 * p - 1), tau(), b(2 * p), lambda, slab);
   }
   void reset_resid() { resid = Y - b0 - X * beta(); }
 
@@ -134,7 +147,26 @@ struct TOChain {
     for (const uvec& idx : id) ad.push_back(sstl::new_adapt(sd_0.elem(idx)));
   }
 
+  // sigma^2 ~ IG(ig_a, ig_c): Gaussian outcomes draw sigma^2 exactly from IG(ig_a + n / 2, ig_c + RSS / 2);
+  // the other families with an outcome scale use a log-scale random walk (sd 0.1) whose ratio includes
+  // the prior and the log-scale Jacobian.
+  double sigma_ig() const {
+    if (!fam.aft && fam.code == 1) {
+      return std::sqrt(1.0 / R::rgamma(ig_a + 0.5 * resid.n_elem, 1.0 / (ig_c + 0.5 * dot(resid, resid))));
+    }
+    double ls = std::log(sd_y), ls_prop = R::rnorm(ls, 0.1), s_prop = std::exp(ls_prop);
+    double ll = fam.aft ? sstl::log_lik_aft(resid, Y, C, sd_y, fam.code) : sstl::log_lik_general(resid, Y, sd_y, fam.code, fam.df);
+    double ll_prop = fam.aft ? sstl::log_lik_aft(resid, Y, C, s_prop, fam.code)
+                             : sstl::log_lik_general(resid, Y, s_prop, fam.code, fam.df);
+    double lp = -2.0 * ig_a * (ls_prop - ls) - ig_c * (1.0 / (s_prop * s_prop) - 1.0 / (sd_y * sd_y));
+    return std::log(R::runif(0.0, 1.0)) < ll_prop - ll + lp ? s_prop : sd_y;
+  }
+
   void step() {
+    if (ext.on && !ext.outer_ess) { // added transitions only (for testing them in isolation)
+      sstl::ext::sweep_to(*this, ext);
+      return;
+    }
     int fc = fam.code;
     if (intercept) {
       b0 = fam.aft ? sstl::update_intercept_to_aft(b0, resid, Y, C, sd_y, fc, 2.0)
@@ -147,24 +179,35 @@ struct TOChain {
       std::vector<mat> no_X;
       auto no_source = [](int, const vec&) { return 0.0; };
       if (fam.aft) {
-        sstl::agess_update_target(b, resid, no_resid, X, no_X, id, ad, it, lambda, std::exp(xi), S_max, slab,
+        sstl::agess_update_target(b, resid, no_resid, X, no_X, id, ad, it, lambda, tau(), S_max, slab,
                                   [&](const vec& r) { return sstl::log_lik_aft(r, Y, C, sd_y, fc); }, no_source, N_s);
       } else {
-        sstl::agess_update_target(b, resid, no_resid, X, no_X, id, ad, it, lambda, std::exp(xi), S_max, slab,
+        sstl::agess_update_target(b, resid, no_resid, X, no_X, id, ad, it, lambda, tau(), S_max, slab,
                                   [&](const vec& r) { return sstl::log_lik_general_kernel(r, Y, sd_y, fc, fam.df); },
                                   no_source, N_s);
       }
     }
-    else if (fam.aft) sstl::update_blocks_aft(b, resid, X, Y, C, id, sd_0, lambda, std::exp(xi), sd_y, S_max, fc, slab, N_s);
-    else sstl::update_blocks_general(b, resid, X, Y, id, sd_0, lambda, std::exp(xi), sd_y, S_max, fc, slab, fam.df, N_s);
+    else if (fam.aft) sstl::update_blocks_aft(b, resid, X, Y, C, id, sd_0, lambda, tau(), sd_y, S_max, fc, slab, N_s);
+    else sstl::update_blocks_general(b, resid, X, Y, id, sd_0, lambda, tau(), sd_y, S_max, fc, slab, fam.df, N_s);
 
-    vec Y_scale = Y - b0;
-    xi = fam.aft ? sstl::update_scale_aft(xi, Y_scale, resid, Y, C, sd_y, 2.0, fc)
-                 : sstl::update_scale_general(xi, Y_scale, resid, Y, sd_y, 2.0, fc, fam.df);
+    if (!log_tau || (ext.on && slab <= 2)) { // residuals from unit-scale predictions (sstl_relu.h)
+      auto ll = [&](const vec& r) {
+        return fam.aft ? sstl::log_lik_aft(r, Y, C, sd_y, fc) : sstl::log_lik_general_kernel(r, Y, sd_y, fc, fam.df);
+      };
+      xi = sstl::ext::scale_to_stable(*this, log_tau ? 2.0 : xi_prior, ll);
+    } else {
+      vec Y_scale = Y - b0;
+      xi = fam.aft ? sstl::update_scale_aft(xi, Y_scale, resid, Y, C, sd_y, 2.0, fc)
+                   : sstl::update_scale_general(xi, Y_scale, resid, Y, sd_y, 2.0, fc, fam.df);
+    }
 
-    // Outcome scale, shape or precision (logistic and Poisson have none)
-    if (fam.aft) sd_y = sstl::update_sigma_to_aft(resid, Y, C, sd_y, fc, 0.1);
-    else if (fc != 2 && fc != 4) sd_y = sstl::update_sigma_to_general(resid, Y, sd_y, fc, fc >= 5 ? 0.3 : 0.1, fam.df);
+    // Outcome scale, shape or precision (logistic and Poisson have none). ig_a > 0 only for
+    // families with an outcome scale; shape and precision keep their own priors.
+    if (ig_a > 0.0) sd_y = sigma_ig();
+    else if (fam.aft) sd_y = sstl::update_sigma_to_aft(resid, Y, C, sd_y, fc, 0.1);
+    else if (fc != 2 && fc != 4) sd_y = sstl::update_sigma_to_general(resid, Y, sd_y, fc, (fc >= 5 && fc <= 7) ? 0.3 : 0.1, fam.df);
+
+    if (ext.on) sstl::ext::sweep_to(*this, ext);
 
     if (agess && ag_iter == N_J) { // AirMCMC: copy the background parameters to the active kernels
       for (sstl::Adapt& A : ad) sstl::agess_copy_background(A);
@@ -355,7 +398,7 @@ struct TLChain {
   }
 
   bool has_sigma() const { return fam.aft || (fam.code != 2 && fam.code != 4); }
-  double sigma_step() const { return (!fam.aft && !grouped && fam.code >= 5) ? 0.3 : 0.1; }
+  double sigma_step() const { return (!fam.aft && !grouped && fam.code >= 5 && fam.code <= 7) ? 0.3 : 0.1; }
   double sigma_update(const vec& resid, const vec& Y, int s, double sigma) const {
     if (ig_a > 0.0) {
       // Gaussian: exact draw of sigma^2 from IG(ig_a + n / 2, ig_c + RSS / 2). Student-t and AFT:
@@ -622,6 +665,53 @@ List eb_tl(TLChain& ch, const List& eb, bool verbose, int width) {
 std::vector<mat> list_mats(const List& x) { return sstl::mat_views(x); }
 std::vector<vec> list_vecs(const List& x) { return sstl::vec_views(x); }
 
+// Extension settings from the list built by SSTL()
+void read_ext(const List& e, sstl::ext::Settings& E) {
+  E.on = true;
+  E.outer_ess = e["outer_ess"];
+  E.direct_inactive = e["direct_inactive"];
+  E.asis = e["asis"];
+  E.mask_correction = e["mask_correction"];
+  E.factor_reps = e["factor_reps"];
+  E.source_pair_reps = e["source_pair_reps"];
+  E.exchange_reps = e["exchange_reps"];
+  E.irls_iter = e["irls_iter"];
+  E.pair_prob = e["pair_prob"];
+  E.quad_prob = e["quad_prob"];
+  E.ghf_prob = e["ghf_prob"];
+  E.t_weight = e["t_weight"];
+  E.working_sd = e["working_sd"];
+  E.single_cw = as<vec>(e["single_cw"]);
+  E.pair_cw = as<vec>(e["pair_cw"]);
+  E.quad_cw = as<vec>(e["quad_cw"]);
+  E.pairs = conv_to<umat>::from(as<mat>(e["pairs"]));
+  E.quads = conv_to<umat>::from(as<mat>(e["quads"]));
+  E.pair_sign = as<vec>(e["pair_sign"]);
+  E.source_pair_cw = as<mat>(e["source_pair_cw"]);
+}
+
+// Block weights recomputed by SSTL()'s closure from EB's final latent state (one column per
+// study) and thresholds, for the main MCMC; the counts then cover the main MCMC only.
+void reweight_ext(const List& e, const mat& B, const NumericVector& lam, sstl::ext::Settings& E) {
+  Function reweight = e["reweight"];
+  List w = reweight(wrap(B), lam);
+  E.single_cw = as<vec>(w["single_cw"]);
+  E.pair_cw = as<vec>(w["pair_cw"]);
+  E.quad_cw = as<vec>(w["quad_cw"]);
+  E.source_pair_cw = as<mat>(w["source_pair_cw"]);
+  E.counts.zeros();
+}
+
+NumericVector ext_counts(const sstl::ext::Settings& E) {
+  NumericVector counts = as_numeric(E.counts);
+  counts.names() = CharacterVector::create(
+    "factor_proposed", "factor_accepted", "factor_support_changed",
+    "source_pair_proposed", "source_pair_accepted", "source_pair_support_changed",
+    "ghf_runs", "ghf_threshold_moves", "ghf_empty_refreshes", "asis_sweeps",
+    "exchange_proposed", "exchange_accepted");
+  return counts;
+}
+
 } // namespace
 
 // [[Rcpp::export]]
@@ -642,6 +732,22 @@ List sstl_fit_to(const arma::mat& X, const arma::vec& Y, const arma::vec& C,
   }
   ch.one_d_until = std::floor(0.5 * n_total) * sstl::AGESS_SSP;
 
+  NumericVector s2p = mcmc["sigma2_prior"];
+  ch.ig_a = s2p[0];
+  ch.ig_c = s2p[1];
+  ch.log_tau = mcmc["log_tau"];
+  ch.xi_prior = 1.0; // EB uses the default slab-scale prior, as in transfer models
+  // The extension runs in EB and in the main MCMC
+  bool has_ext = mcmc.containsElementNamed("ext");
+  List e;
+  if (has_ext) {
+    e = mcmc["ext"];
+    read_ext(e, ch.ext);
+    ch.ext.collapse = !aft && fam_code == 1 && ch.ig_a > 0.0; // EB always estimates the outcome scale
+    ch.ext.ig_a = ch.ig_a;
+    ch.ext.ig_c = ch.ig_c;
+  }
+
   if (eb.isNotNull()) {
     List ebl(eb);
     List eb_init = ebl["init"];
@@ -658,6 +764,7 @@ List sstl_fit_to(const arma::mat& X, const arma::vec& Y, const arma::vec& C,
     eb_out = eb_to(ch, ebl, show, width);
     ch.lambda = eb_out["lambda_final"];
     if (!intercept) ch.b0 = as<double>(init["b0"]);
+    if (has_ext) reweight_ext(e, mat(ch.b), NumericVector::create(ch.lambda), ch.ext);
   } else {
     ch.b = as<vec>(init["b.c"]);
     ch.xi = init["xi"];
@@ -669,6 +776,7 @@ List sstl_fit_to(const arma::mat& X, const arma::vec& Y, const arma::vec& C,
   ch.id = make_blocks(p, mcmc["block_size"]);
   ch.sd_0 = as<vec>(init["sd.0"]);
   if (ch.agess) ch.prepare_agess();
+  ch.xi_prior = mcmc["xi_prior"];
   ch.reset_resid();
 
   int N = mcmc["N"];
@@ -682,6 +790,7 @@ List sstl_fit_to(const arma::mat& X, const arma::vec& Y, const arma::vec& C,
     mc_tau.set_size(N);
   }
 
+  ch.N_s.zeros(K); // stays zero when the extension runs without the outer ESS sweep
   if (show) Rprintf("Main MCMC (%s)\n", label.c_str());
   ProgressBar pb(N, show, width);
   for (int i = 0; i < N; ++i) {
@@ -689,7 +798,7 @@ List sstl_fit_to(const arma::mat& X, const arma::vec& Y, const arma::vec& C,
     ch.step();
     if (debug) {
       mc_b.row(i) = ch.b.t();
-      mc_tau(i) = std::exp(ch.xi);
+      mc_tau(i) = ch.tau();
       N_s.row(i) = ch.N_s.t();
     }
     mc_sigma(i) = ch.sd_y;
@@ -710,6 +819,7 @@ List sstl_fit_to(const arma::mat& X, const arma::vec& Y, const arma::vec& C,
   }
   out["lambda"] = ch.lambda;
   if (eb.isNotNull()) out["EB"] = eb_out;
+  if (ch.ext.on) out["ext_counts"] = ext_counts(ch.ext);
   return out;
 }
 
@@ -756,31 +866,10 @@ List sstl_fit_tl(const arma::mat& X_T, const arma::vec& Y_T, const arma::vec& C_
   List e;
   if (has_ext) {
     e = mcmc["ext"];
-    sstl::ext::Settings& E = ch.ext;
-    E.on = true;
-    E.outer_ess = e["outer_ess"];
-    E.direct_inactive = e["direct_inactive"];
-    E.asis = e["asis"];
-    E.mask_correction = e["mask_correction"];
-    E.factor_reps = e["factor_reps"];
-    E.source_pair_reps = e["source_pair_reps"];
-    E.exchange_reps = e["exchange_reps"];
-    E.irls_iter = e["irls_iter"];
-    E.pair_prob = e["pair_prob"];
-    E.quad_prob = e["quad_prob"];
-    E.ghf_prob = e["ghf_prob"];
-    E.t_weight = e["t_weight"];
-    E.working_sd = e["working_sd"];
-    E.single_cw = as<vec>(e["single_cw"]);
-    E.pair_cw = as<vec>(e["pair_cw"]);
-    E.quad_cw = as<vec>(e["quad_cw"]);
-    E.pairs = conv_to<umat>::from(as<mat>(e["pairs"]));
-    E.quads = conv_to<umat>::from(as<mat>(e["quads"]));
-    E.pair_sign = as<vec>(e["pair_sign"]);
-    E.collapse = !aft && fam_code == 1 && ch.ig_a > 0.0; // EB always estimates the outcome scales
-    E.ig_a = ch.ig_a;
-    E.ig_c = ch.ig_c;
-    E.source_pair_cw = as<mat>(e["source_pair_cw"]);
+    read_ext(e, ch.ext);
+    ch.ext.collapse = !aft && fam_code == 1 && ch.ig_a > 0.0; // EB always estimates the outcome scales
+    ch.ext.ig_a = ch.ig_a;
+    ch.ext.ig_c = ch.ig_c;
   }
   if (eb.isNotNull()) {
     List ebl(eb);
@@ -796,15 +885,7 @@ List sstl_fit_tl(const arma::mat& X_T, const arma::vec& Y_T, const arma::vec& C_
       ch.b0_T = as<double>(init["b0_T"]);
       ch.b0_s = as<vec>(init["b0_s"]);
     }
-    if (has_ext) { // block weights from EB's final state and thresholds; counts cover the main MCMC only
-      Function reweight = e["reweight"];
-      List w = reweight(wrap(mat(join_rows(ch.bt, ch.bs))), final_lam);
-      ch.ext.single_cw = as<vec>(w["single_cw"]);
-      ch.ext.pair_cw = as<vec>(w["pair_cw"]);
-      ch.ext.quad_cw = as<vec>(w["quad_cw"]);
-      ch.ext.source_pair_cw = as<mat>(w["source_pair_cw"]);
-      ch.ext.counts.zeros();
-    }
+    if (has_ext) reweight_ext(e, mat(join_rows(ch.bt, ch.bs)), final_lam, ch.ext);
   } else {
     set_state(init);
     ch.lambda_T = lambda_T;
@@ -880,14 +961,6 @@ List sstl_fit_tl(const arma::mat& X_T, const arma::vec& Y_T, const arma::vec& C_
   lam.tail(S) = ch.lambda_s;
   out["lambda"] = as_numeric(lam);
   if (eb.isNotNull()) out["EB"] = eb_out;
-  if (ch.ext.on) {
-    NumericVector counts = as_numeric(ch.ext.counts);
-    counts.names() = CharacterVector::create(
-      "factor_proposed", "factor_accepted", "factor_support_changed",
-      "source_pair_proposed", "source_pair_accepted", "source_pair_support_changed",
-      "ghf_runs", "ghf_threshold_moves", "ghf_empty_refreshes", "asis_sweeps",
-      "exchange_proposed", "exchange_accepted");
-    out["ext_counts"] = counts;
-  }
+  if (ch.ext.on) out["ext_counts"] = ext_counts(ch.ext);
   return out;
 }

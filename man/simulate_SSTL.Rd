@@ -37,9 +37,9 @@ value per source. Ignored when K = 0.}
 
 \item{K}{Number of source studies; 0 generates the target study only.}
 
-\item{family}{Outcome family, as in \code{\link[=SSTL]{SSTL()}}: 'Gaussian', 'Logistic',
-'Student-t', 'Poisson', 'Negative-binomial', 'Gamma', 'Beta', 'Weibull',
-'Lognormal', or 'Loglogistic'. Case-insensitive.}
+\item{family}{Outcome family, as in \code{\link[=SSTL]{SSTL()}} except 'Quantile': 'Gaussian',
+'Logistic', 'Student-t', 'Poisson', 'Negative-binomial', 'Gamma', 'Beta',
+'Weibull', 'Lognormal', or 'Loglogistic'. Case-insensitive.}
 
 \item{s0}{Number of nonzero target coefficients (the first s0 predictors).}
 

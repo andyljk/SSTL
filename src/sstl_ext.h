@@ -1,6 +1,6 @@
 #pragma once
-// Extension of the ESS sweep for non-grouped transfer models with hard-indicator
-// slabs ('nlp', 'nlp2', 'guassian'). Added to the original sweep:
+// Extension of the ESS sweep for non-grouped models (transfer, and target-only without the
+// source parts) with hard-indicator slabs ('nlp', 'nlp2', 'guassian'). Added to the original sweep:
 //   * joint target/source factor support proposals on blocks of 1, 2 or 4
 //     coordinates, and source-only pair proposals (collapsed MH moves);
 //   * interweaving of the slab scales with the active coefficients held fixed;
@@ -36,6 +36,8 @@ struct Settings {
 };
 
 // One study: the target (index 0) or a source. b points at its latent vector (w, a, a0).
+// Slab scale tau = |xi| with xi ~ N(0, s_tau^2) (half-normal), or with log_tau (target-only
+// models with the SSTL <= 1.4.0 prior) tau = exp(xi) with xi ~ N(0, s_tau^2).
 struct Study {
   const arma::mat* X;
   const arma::vec* Y;
@@ -44,12 +46,14 @@ struct Study {
   double* b;
   double* xi;
   arma::vec* resid;
+  bool log_tau = false;
+  double tau() const { return log_tau ? std::exp(*xi) : std::abs(*xi); }
 };
 
 struct Model {
   int fam, slab;
   bool aft;
-  double df;
+  double df;  // Student-t degrees of freedom, or the quantile level of 'Quantile'
   int p, S_max;
 };
 
@@ -106,11 +110,15 @@ inline double loglik(const Model& M, const Study& st, const arma::vec& r) {
                : log_lik_general_kernel(r, *st.Y, st.sig, M.fam, M.df);
 }
 
-// Score g and curvature c = -(second derivative) of each observation's log likelihood
-// with respect to its linear predictor (eta = Y - resid; AFT: resid = log time - eta).
-// Used only to build proposals, so the exponential terms (Weibull, Poisson) are evaluated
-// at a capped argument: far from the data a few observations would otherwise get weights
-// like exp(40) and make the small working systems singular.
+// Score g and curvature c of each observation's log likelihood with respect to its linear
+// predictor (eta = Y - resid; AFT: resid = log time - eta), at the current shape, scale or
+// precision: c is minus the second derivative where that is positive (Gaussian, logistic,
+// Poisson, negative binomial, gamma, AFT), the Fisher information for beta outcomes and the
+// asymmetric Laplace, and the IRLS weight (df + 1) / (df s^2 + r^2) of Student-t regression
+// (g = c r). Used only to build proposals, so the exponential terms (Weibull, Poisson, negative
+// binomial, gamma) are evaluated at a capped argument and beta means at a clamped eta: far from
+// the data a few observations would otherwise get weights like exp(40) and make the small
+// working systems singular.
 inline void eta_derivs(const Model& M, const Study& st, const arma::vec& r, arma::vec& g, arma::vec& c) {
   int n = r.n_elem;
   const arma::vec& Y = *st.Y;
@@ -127,6 +135,26 @@ inline void eta_derivs(const Model& M, const Study& st, const arma::vec& r, arma
         double mu = R::plogis(eta, 0.0, 1.0, 1, 0);
         g(i) = Y(i) - mu;
         c(i) = mu * (1.0 - mu);
+      } else if (M.fam == 3) { // Student-t, scale s
+        c(i) = (M.df + 1.0) / (M.df * s * s + r(i) * r(i));
+        g(i) = c(i) * r(i);
+      } else if (M.fam == 5) { // negative binomial, shape s
+        double mu = std::exp(std::min(eta, 20.0));
+        g(i) = s * (Y(i) - mu) / (s + mu);
+        c(i) = (Y(i) + s) * s * mu / ((s + mu) * (s + mu));
+      } else if (M.fam == 6) { // gamma, shape s: y exp(-eta) with -eta capped
+        double ye = Y(i) * std::exp(std::min(-eta, 20.0));
+        g(i) = s * (ye - 1.0);
+        c(i) = s * ye;
+      } else if (M.fam == 7) { // beta, precision s
+        double e = std::max(-30.0, std::min(eta, 30.0));
+        double mu = R::plogis(e, 0.0, 1.0, 1, 0), mu1 = R::plogis(e, 0.0, 1.0, 0, 0), v = mu * mu1;
+        double ystar = std::log(Y(i)) - std::log1p(-Y(i)), mustar = R::digamma(mu * s) - R::digamma(mu1 * s);
+        g(i) = s * v * (ystar - mustar);
+        c(i) = s * s * v * v * (R::trigamma(mu * s) + R::trigamma(mu1 * s));
+      } else if (M.fam == 8) { // asymmetric Laplace at quantile level df, scale s: subgradient of -rho(r / s)
+        g(i) = (M.df - (r(i) < 0.0 ? 1.0 : 0.0)) / s;
+        c(i) = M.df * (1.0 - M.df) / (s * s);
       } else { // Poisson
         double mu = std::exp(std::min(eta, 20.0));
         g(i) = Y(i) - mu;
@@ -316,7 +344,7 @@ inline int factor_move(const Model& M, const Settings& E, std::vector<Study>& st
     if (!joint && j != 0 && j != src) continue;
     const double* b = st[j].b;
     double thr = threshold_from_a0(b[2 * p], st[j].lambda);
-    tau[j] = std::abs(*st[j].xi);
+    tau[j] = st[j].tau();
     sdp[j] = E.working_sd * tau[j];
     int s_tot = 0;
     for (int i = 0; i < p; ++i) s_tot += b[p + i] > thr;
@@ -466,11 +494,12 @@ inline int factor_move(const Model& M, const Settings& E, std::vector<Study>& st
 }
 
 // Slab-scale interweaving: slice update of eta = log tau given the active coefficients
-// beta_A, which stay fixed; active weights are rebuilt and the sign of xi redrawn.
+// beta_A, which stay fixed; active weights are rebuilt and (tau = |xi|) the sign of xi redrawn.
+// The prior of eta is that of log |xi| (xi ~ N(0, s_tau^2)), or N(0, s_tau^2) when tau = exp(xi).
 inline void asis(const Model& M, Study& st) {
   int p = M.p;
   double* b = st.b;
-  double thr = threshold_from_a0(b[2 * p], st.lambda), tau = std::abs(*st.xi);
+  double thr = threshold_from_a0(b[2 * p], st.lambda), tau = st.tau();
   std::vector<int> A;
   std::vector<double> beta;
   for (int i = 0; i < p; ++i) {
@@ -484,7 +513,8 @@ inline void asis(const Model& M, Study& st) {
     return;
   }
   auto logf = [&](double eta) {
-    double t = std::exp(eta), out = eta - t * t / (2.0 * st.s_tau * st.s_tau);
+    double t = std::exp(eta);
+    double out = st.log_tau ? -eta * eta / (2.0 * st.s_tau * st.s_tau) : eta - t * t / (2.0 * st.s_tau * st.s_tau);
     for (double bb : beta) out += log_slab(bb, t, M.slab);
     return out;
   };
@@ -504,7 +534,8 @@ inline void asis(const Model& M, Study& st) {
   }
   double t_new = std::exp(eta_new);
   for (size_t q = 0; q < A.size(); ++q) b[A[q]] = H_inv(beta[q] / t_new, M.slab);
-  *st.xi = (R::runif(0.0, 1.0) < 0.5 ? 1.0 : -1.0) * t_new;
+  if (st.log_tau) *st.xi = eta_new;
+  else *st.xi = (R::runif(0.0, 1.0) < 0.5 ? 1.0 : -1.0) * t_new;
 }
 
 // Log likelihood used by the H step of GHF. With E.collapse (Gaussian, sigma^2 ~ IG(a, c)
@@ -524,7 +555,7 @@ inline void ghf(const Model& M, Settings& E, std::vector<Study>& st) {
   std::vector<arma::vec> tau_h(J), coef(J), coef_prop(J), resid_prop(J);
   double ll = 0.0;
   for (int j = 0; j < J; ++j) {
-    double tau = std::abs(*st[j].xi), thr = threshold_from_a0(st[j].b[2 * p], st[j].lambda);
+    double tau = st[j].tau(), thr = threshold_from_a0(st[j].b[2 * p], st[j].lambda);
     tau_h[j].set_size(p);
     coef[j].set_size(p);
     for (int i = 0; i < p; ++i) {
@@ -675,22 +706,13 @@ inline bool exchange(const Model& M, std::vector<Study>& st, arma::uword i, arma
 inline void interweave_relu(const Model& M, Study& st);
 inline void ghf_relu(const Model& M, Settings& E, std::vector<Study>& st);
 
-// The added transitions, applied after the original ESS sweep of a TLChain. When any of
-// them ran, the chain recomputes its residuals and target coefficients exactly at the end.
-template <class Chain>
-void sweep(Chain& ch, Settings& E) {
-  int S = ch.S();
-  Model M{ch.fam.code, ch.slab, ch.fam.aft, ch.fam.df, ch.p(), ch.S_max};
+// The added transitions on the populations st (target first, then any sources), applied after
+// the original ESS sweep. reset() recomputes the chain's residuals and target coefficients
+// exactly; it runs at the end when any transition ran. Returns whether GHF ran.
+template <class Reset>
+bool moves(const Model& M, Settings& E, std::vector<Study>& st, Reset reset) {
+  int S = st.size() - 1;
   bool relu = M.slab <= 2;
-  std::vector<Study> st(S + 1);
-  st[0] = Study{&ch.X_T, &ch.Y_T, ch.fam.aft ? &ch.C_T : nullptr, ch.sig_T, ch.lambda_T, ch.xi_prior,
-                ch.bt.memptr(), &ch.xi, &ch.resid_T};
-  for (int s = 0; s < S; ++s) {
-    // 0.2 is the source slab-scale prior sd used by the source scale update in step_sources()
-    st[s + 1] = Study{&ch.X_s[s], &ch.Y_s[s], ch.fam.aft ? &ch.C_s[s] : nullptr, ch.sig_s(s), ch.lambda_s(s), 0.2,
-                      ch.bs.colptr(s), &ch.xi_s(s), &ch.resid_S[s]};
-  }
-
   for (int r = 0; r < E.factor_reps; ++r) {
     arma::uvec B;
     if (E.quads.n_rows > 0 && R::runif(0.0, 1.0) < E.quad_prob) {
@@ -729,13 +751,30 @@ void sweep(Chain& ch, Settings& E) {
   bool ran_ghf = E.ghf_prob > 0.0 && R::runif(0.0, 1.0) < E.ghf_prob;
   if (ran_ghf) {
     if (relu) {
-      ch.reset_resid(); // the ReLU selector decodes from residuals synchronized after interweaving
+      reset(); // the ReLU selector decodes from residuals synchronized after interweaving
       ghf_relu(M, E, st);
     } else {
       ghf(M, E, st);
     }
   }
-  if (E.factor_reps > 0 || E.source_pair_reps > 0 || E.exchange_reps > 0 || E.asis || ran_ghf) ch.reset_resid();
+  if (E.factor_reps > 0 || (S > 0 && E.source_pair_reps > 0) || E.exchange_reps > 0 || E.asis || ran_ghf) reset();
+  return ran_ghf;
+}
+
+// The added transitions after the ESS sweep of a TLChain
+template <class Chain>
+void sweep(Chain& ch, Settings& E) {
+  int S = ch.S();
+  Model M{ch.fam.code, ch.slab, ch.fam.aft, ch.fam.df, ch.p(), ch.S_max};
+  std::vector<Study> st(S + 1);
+  st[0] = Study{&ch.X_T, &ch.Y_T, ch.fam.aft ? &ch.C_T : nullptr, ch.sig_T, ch.lambda_T, ch.xi_prior,
+                ch.bt.memptr(), &ch.xi, &ch.resid_T};
+  for (int s = 0; s < S; ++s) {
+    // 0.2 is the source slab-scale prior sd used by the source scale update in step_sources()
+    st[s + 1] = Study{&ch.X_s[s], &ch.Y_s[s], ch.fam.aft ? &ch.C_s[s] : nullptr, ch.sig_s(s), ch.lambda_s(s), 0.2,
+                      ch.bs.colptr(s), &ch.xi_s(s), &ch.resid_S[s]};
+  }
+  bool ran_ghf = moves(M, E, st, [&] { ch.reset_resid(); });
   // After a collapsed GHF step, restore each integrated noise variance from its conditional
   // IG(a + n / 2, c + RSS / 2) before any transition conditions on it again
   if (ran_ghf && E.collapse) {
@@ -745,6 +784,21 @@ void sweep(Chain& ch, Settings& E) {
       ch.sig_s(s) = std::sqrt(1.0 / R::rgamma(E.ig_a + 0.5 * ch.resid_S[s].n_elem,
                                               1.0 / (E.ig_c + 0.5 * arma::dot(ch.resid_S[s], ch.resid_S[s]))));
     }
+  }
+}
+
+// The added transitions after the ESS sweep of a TOChain: the same moves on the target alone,
+// with the target-only slab-scale prior (half-normal, or log-normal with sd 2 on the log scale)
+template <class Chain>
+void sweep_to(Chain& ch, Settings& E) {
+  Model M{ch.fam.code, ch.slab, ch.fam.aft, ch.fam.df, ch.p(), ch.S_max};
+  std::vector<Study> st(1);
+  st[0] = Study{&ch.X, &ch.Y, ch.fam.aft ? &ch.C : nullptr, ch.sd_y, ch.lambda, ch.log_tau ? 2.0 : ch.xi_prior,
+                ch.b.memptr(), &ch.xi, &ch.resid, ch.log_tau};
+  bool ran_ghf = moves(M, E, st, [&] { ch.reset_resid(); });
+  if (ran_ghf && E.collapse) {
+    ch.sd_y = std::sqrt(1.0 / R::rgamma(E.ig_a + 0.5 * ch.resid.n_elem,
+                                        1.0 / (E.ig_c + 0.5 * arma::dot(ch.resid, ch.resid))));
   }
 }
 

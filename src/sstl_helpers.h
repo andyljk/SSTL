@@ -210,6 +210,15 @@ inline double log_lik_general(const arma::vec& resid, const arma::vec& Y, double
       double one_minus_mu = R::plogis(eta, 0.0, 1.0, 0, 0);
       ll += R::dbeta(y_ptr[i], mu * sd_y, one_minus_mu * sd_y, 1);
     }
+
+  } else if (fam_code == 8) { // --- Quantile: asymmetric Laplace at level df, sd_y is the scale ---
+    // log f = log(df (1 - df)) - log(sd_y) - rho_df(r / sd_y), rho_q(u) = u (q - 1{u < 0})
+    double inv_sd = 1.0 / sd_y;
+    double c0 = std::log(df * (1.0 - df)) - std::log(sd_y);
+    for(int i = 0; i < n; ++i) {
+      double zi = r_ptr[i] * inv_sd;
+      ll += c0 - zi * (df - (zi < 0.0 ? 1.0 : 0.0));
+    }
   }
 
   return ll;
@@ -264,6 +273,12 @@ inline double log_lik_general_kernel(const arma::vec& resid, const arma::vec& Y,
       ll += a * std::log(y_ptr[i]) + b * std::log1p(-y_ptr[i]) - std::lgamma(a) - std::lgamma(b);
     }
     return ll;
+
+  } else if (fam_code == 8) { // --- Quantile: -sum rho_df(r) / sd_y, drops n * (log(df (1 - df)) - log(sd_y)) ---
+    for(int i = 0; i < n; ++i) {
+      ll += r_ptr[i] * (df - (r_ptr[i] < 0.0 ? 1.0 : 0.0));
+    }
+    return -ll / sd_y;
   }
 
   return log_lik_general(resid, Y, sd_y, fam_code, df); // Gaussian and logistic are already cheap.
