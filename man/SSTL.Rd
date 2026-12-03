@@ -68,7 +68,8 @@ If FALSE, use the supplied logged times. Ignored for general outcome families.}
 \item{intercept}{Whether to estimate an intercept in each study.}
 
 \item{slab}{Slab transformation, one of 'exp', 'poly', 'nlp', 'nlp2', or
-'guassian'; passed to both EB and MCMC.}
+'gaussian' (the earlier spelling 'guassian' is also accepted); passed to
+both EB and MCMC.}
 
 \item{df}{Fixed positive degrees of freedom for Student-t outcomes.}
 
@@ -82,8 +83,7 @@ with check loss rho_q(u) = u (q - 1{u < 0}).}
 (1), K_block (iterations per SAEM update, 10), gamma_power (Robbins-Monro
 step exponent, 0.9), lr (learning rate, 0.1), schedule (learning-rate decay
 exponent, 0.5), lambda_min, lambda_max (1e4), and polyak_start (0.9).
-Target-only models also accept optimizer ('legacy' or 'adagrad'),
-adagrad_eps (1e-8), and max_log_step (0.35), with lambda_min 1e-6. Transfer
+Target-only models use lambda_min 1e-6. Transfer
 models also accept polyak (TRUE) and warm_start (TRUE: ten MCEM iterations of
 300 draws before SAEM), with lambda_min 1e-3. S.max and block_size given in
 ... also apply to EB unless set here.}
@@ -99,8 +99,8 @@ of ess_ext are then on by default, and 'AGESS' for grouped models. Plain
 ESS is sampler = 'ESS' with ess_ext = FALSE. sampler = 'AGESS' with
 ess_ext = TRUE (non-grouped models) adds the extended moves to the AGESS
 sweep (see Details). Draws identical to SSTL
-1.4.0 (ESS or AGESS) also need sigma2_prior = c(0, 0) for families with an
-outcome scale and, for target-only models, tau_prior = 'lognormal'.}
+1.4.0 (ESS or AGESS, transfer models) also need sigma2_prior = c(0, 0) for
+families with an outcome scale.}
 
 \item{...}{Additional sampler arguments:
 \describe{
@@ -109,22 +109,17 @@ outcome scale and, for target-only models, tau_prior = 'lognormal'.}
 \item{block_size}{Number of coefficients updated jointly (1).}
 \item{debug}{If TRUE, also return latent draws, slab scales, and slice
 iteration counts.}
-\item{b.c, sd.0, xi, sd_y, b0}{Target-only initial latent vector, prior
-standard deviations of the latent parameters, slab-scale shadow
-variable (1), outcome scale, shape or precision (1), and intercept (0).
-The extended sampler needs the default sd.0 (all ones); pass
-ess_ext = FALSE for other values.}
+\item{b.c, xi, sd_y, b0}{Target-only initial latent vector, slab-scale
+shadow variable (1), outcome scale, shape or precision (1), and
+intercept (0).}
 \item{bt.c, bs.c, xi, xi_s, sig_T, sig_s, b0_T, b0_s}{Transfer-model initial
 target and source latent parameters, slab-scale shadow variables (0.5),
 outcome scales (1), and intercepts (0).}
-\item{tau_prior}{Prior on the target slab scale tau. 'half-normal'
-(default): tau = |xi| with xi ~ N(0, xi_prior^2). Target-only models
-also accept 'lognormal', the prior of SSTL 1.4.0 and earlier: tau =
-exp(xi) with xi ~ N(0, 2^2). Source slab scales are half-normal with
-standard deviation 0.2.}
 \item{xi_prior}{Prior standard deviation of the target slab-scale shadow
-variable under the half-normal prior in non-grouped models (1); the EB
-stage always uses 1. Grouped models use 2 in both stages.}
+variable in non-grouped models (1): the target slab scale is tau = |xi|
+with xi ~ N(0, xi_prior^2). The EB stage always uses 1. Grouped models
+use 2 in both stages. Source slab scales are half-normal with standard
+deviation 0.2.}
 \item{fix_sigma}{Transfer models: if TRUE, hold sig_T and sig_s fixed during
 the main MCMC instead of updating them (FALSE). With EB = TRUE, EB still
 estimates them and the main MCMC holds them at EB's final draw.}
@@ -205,7 +200,7 @@ update in GHF's H step stays an ESS update. The source sweep is then
 AGESS's, so direct_inactive (FALSE there) and outer_ess = FALSE are not
 available.
 
-With a hard-indicator slab ('nlp', 'nlp2', 'guassian') the defaults are
+With a hard-indicator slab ('nlp', 'nlp2', 'gaussian') the defaults are
 factor_reps = 4, source_pair_reps = 0, exchange_reps = 0 and
 working_sd = 3; the support proposals integrate the threshold out, the
 interweaving updates the slab scales, and the GHF thresholds are the
