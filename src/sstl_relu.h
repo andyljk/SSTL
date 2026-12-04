@@ -66,8 +66,8 @@ inline Cond cond_diag(const arma::mat& P, const arma::vec& l, const arma::uvec& 
   Cond out;
   if (A.n_elem == 0) return out;
   out.R = arma::chol(arma::mat(P.submat(A, A)));
-  arma::vec y = arma::solve(arma::trimatl(out.R.t()), arma::vec(l.elem(A)));
-  out.mu = arma::solve(arma::trimatu(out.R), y);
+  arma::vec y = arma::solve(arma::trimatl(out.R.t()), arma::vec(l.elem(A)), arma::solve_opts::fast);
+  out.mu = arma::solve(arma::trimatu(out.R), y, arma::solve_opts::fast);
   out.logZ = -arma::sum(arma::log(arma::vec(sd.elem(A)))) - arma::sum(arma::log(out.R.diag())) + 0.5 * arma::dot(y, y);
   return out;
 }

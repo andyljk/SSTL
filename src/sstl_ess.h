@@ -345,7 +345,7 @@ double update_target_scale(double xi_t_curr, const double sd_0, const arma::vec&
   double theta_max = theta;
 
   double xi_prop = xi_t_curr;
-  vec resid_T_prop = resid_T;
+  vec resid_T_prop;
   std::vector<vec> resid_S_prop(S);
 
   int iter = 0;
@@ -364,8 +364,8 @@ double update_target_scale(double xi_t_curr, const double sd_0, const arma::vec&
     }
 
     if(prop_ll > log_y_thresh) {
-      resid_T = resid_T_prop;
-      resid_S = resid_S_prop;
+      resid_T.swap(resid_T_prop);
+      for (int s = 0; s < S; s++) resid_S[s].swap(resid_S_prop[s]);
       break;
     } else {
       iter++;
@@ -420,7 +420,7 @@ arma::vec update_source_scales(const arma::vec& xi_s_curr, const double sd_0,
     }
 
     if(prop_ll > log_y_thresh) {
-      resid_S = resid_S_prop;
+      for (int s = 0; s < S; s++) resid_S[s].swap(resid_S_prop[s]);
       break;
     } else {
       iter++;
@@ -462,7 +462,7 @@ double update_intercept(double b0_curr, arma::vec& resid, double sd_prior, LL ll
     double prop_ll = ll(resid_prop);
 
     if(prop_ll > log_y_thresh) {
-      resid = resid_prop;
+      resid.swap(resid_prop);
       break;
     } else {
       iter++;

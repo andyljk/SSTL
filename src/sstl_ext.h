@@ -220,8 +220,8 @@ inline Cond cond(const arma::mat& P, const arma::vec& l, const arma::uvec& A, do
   Cond out;
   if (A.n_elem == 0) return out;
   out.R = arma::chol(arma::mat(P.submat(A, A)));
-  arma::vec y = arma::solve(arma::trimatl(out.R.t()), arma::vec(l.elem(A)));
-  out.mu = arma::solve(arma::trimatu(out.R), y);
+  arma::vec y = arma::solve(arma::trimatl(out.R.t()), arma::vec(l.elem(A)), arma::solve_opts::fast);
+  out.mu = arma::solve(arma::trimatu(out.R), y, arma::solve_opts::fast);
   out.logZ = -(double) A.n_elem * std::log(sd_prior) - arma::sum(arma::log(out.R.diag())) + 0.5 * arma::dot(y, y);
   return out;
 }
@@ -254,8 +254,8 @@ inline Cond cond(const Factors& F, int mk, const arma::vec& l) {
   Cond out;
   if (F.A[mk].n_elem == 0) return out;
   out.R = F.R[mk];
-  arma::vec y = arma::solve(arma::trimatl(out.R.t()), arma::vec(l.elem(F.A[mk])));
-  out.mu = arma::solve(arma::trimatu(out.R), y);
+  arma::vec y = arma::solve(arma::trimatl(out.R.t()), arma::vec(l.elem(F.A[mk])), arma::solve_opts::fast);
+  out.mu = arma::solve(arma::trimatu(out.R), y, arma::solve_opts::fast);
   out.logZ = F.c[mk] + 0.5 * arma::dot(y, y);
   return out;
 }
@@ -279,7 +279,7 @@ inline arma::vec draw_mix(const Cond& cd, double tw) {
   arma::vec z(d);
   for (int i = 0; i < d; ++i) z(i) = R::rnorm(0.0, 1.0);
   double scale = (R::runif(0.0, 1.0) < tw) ? 1.0 / std::sqrt(R::rchisq(3.0) / 3.0) : 1.0;
-  return cd.mu + arma::solve(arma::trimatu(cd.R), z) * scale;
+  return cd.mu + arma::solve(arma::trimatu(cd.R), z, arma::solve_opts::fast) * scale;
 }
 
 // Index drawn from normalized log probabilities
