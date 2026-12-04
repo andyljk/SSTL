@@ -177,7 +177,7 @@ struct TOChain {
     }
     else sstl::update_blocks(b, resid, X, id, lambda, tau(), S_max, slab, ll, N_s);
 
-    xi = sstl::ext::scale_to_stable(*this, xi_prior, ll); // residuals from unit-scale predictions (sstl_relu.h)
+    xi = sstl::update_to_scale(*this, xi_prior, ll);
 
     // Outcome scale, shape or precision (logistic and Poisson have none). ig_a > 0 only for
     // families with an outcome scale; shape and precision keep their own priors.
@@ -418,22 +418,12 @@ struct TLChain {
       sstl::update_target(bt, resid_T, resid_S, X_T, X_s, id, lambda_T, tau, S_max, slab, ll_T, ll_S, N_t);
     }
 
-    // The ReLU extension's stable scale updates build their own responses (sstl_relu.h)
-    bool stable_scale = ext.on && slab <= 2;
-    vec Y_T_scale = Y_T - b0_T;
-    std::vector<vec> Y_s_scale(S);
-    if (!stable_scale) {
-      for (int s = 0; s < S; ++s) {
-        Y_s_scale[s] = Y_s[s] - b0_s(s) - sstl::xb_sparse(X_s[s], coef(bs.col(s), lambda_s(s), std::abs(xi_s(s))));
-      }
-    }
     double sd_0 = grouped ? 2.0 : xi_prior;
-    if (stable_scale) xi = sstl::ext::scale_target_stable(*this, sd_0, ll_T, ll_S);
-    else xi = sstl::update_target_scale(xi, sd_0, Y_T_scale, resid_T, Y_s_scale, resid_S, ll_T, ll_S);
+    xi = sstl::update_target_scale(*this, sd_0, ll_T, ll_S);
     beta_T = coef(bt, lambda_T, std::abs(xi));
     if (has_sigma() && !fix_sigma) sig_T = sigma_update(resid_T, Y_T, -1, sig_T);
 
-    if (S > 0) step_sources(Y_s_scale, it, ll_S);
+    if (S > 0) step_sources(it, ll_S);
     if (ext.on) sstl::ext::sweep(*this, ext);
 
     if (agess && ag_iter == N_J) { // AirMCMC: copy the background parameters to the active kernels
@@ -446,7 +436,7 @@ struct TLChain {
 
   // Sources: intercepts, biases, slab scales, outcome scales
   template <class LLS>
-  void step_sources(std::vector<vec>& Y_s_scale, const sstl::AgessStep& it, LLS& ll_S) {
+  void step_sources(const sstl::AgessStep& it, LLS& ll_S) {
     int S = this->S();
     if (intercept) {
       for (int s = 0; s < S; ++s) b0_s(s) = sstl::update_intercept(b0_s(s), resid_S[s], 2.0, [&](const vec& r) { return ll_S(s, r); });
@@ -462,11 +452,7 @@ struct TLChain {
       sstl::update_sources(bs, resid_S, X_s, lambda_s, tau_S, S_max, slab, ext.direct_inactive, ll_S, N_s);
     }
 
-    if (ext.on && slab <= 2) xi_s = sstl::ext::scale_sources_stable(*this, 0.2, ll_S);
-    else {
-      for (int s = 0; s < S; ++s) Y_s_scale[s] = Y_s[s] - b0_s(s) - sstl::xb_sparse(X_s[s], beta_T);
-      xi_s = sstl::update_source_scales(xi_s, 0.2, Y_s_scale, resid_S, ll_S);
-    }
+    xi_s = sstl::update_source_scales(*this, 0.2, ll_S);
     if (has_sigma() && !fix_sigma) {
       for (int s = 0; s < S; ++s) sig_s(s) = sigma_update(resid_S[s], Y_s[s], s, sig_s(s));
     }

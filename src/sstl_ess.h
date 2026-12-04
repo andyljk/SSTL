@@ -318,123 +318,124 @@ void update_sources(arma::mat& bs_c, std::vector<arma::vec>& resid_S, const std:
   }
 }
 
-// Target slab-scale shadow xi (tau = |xi|, prior N(0, sd_0^2)), at most 20 proposals before keeping
-// the current value. Scale-adjusted responses Y_*_scale (responses less the parts of the linear
-// predictors that do not scale with tau) construct the proposed residuals.
-template <class LLT, class LLS>
-double update_target_scale(double xi_t_curr, const double sd_0, const arma::vec& Y_T_scale, arma::vec& resid_T,
-                           const std::vector<arma::vec>& Y_s_scale_cpp, std::vector<arma::vec>& resid_S,
-                           LLT& ll_T, LLS& ll_S) {
-  using namespace arma;
-  int S = resid_S.size();
-
-  double nu = R::rnorm(0, sd_0);
-
-  double tau_curr = std::abs(xi_t_curr);
-
-  double current_ll = ll_T(resid_T);
-  for(int s=0; s<S; s++) {
-    current_ll += ll_S(s, resid_S[s]);
+// Target slab-scale shadow xi (tau = |xi|, prior N(0, sd_0^2)): ESS with at most 20 proposals
+// before keeping the current value. Every coefficient is tau times its unit-scale value, so each
+// residual is evaluated as Y_adj - tau' z from the unit-scale prediction z (Y_adj: the response less
+// the intercept and, in sources, the bias) rather than as Y_adj - (Y_adj - r) tau' / tau from the
+// cached residual r, which would amplify any rounding in r by tau' / tau.
+template <class Chain, class LLT, class LLS>
+double update_target_scale(Chain& ch, double sd_0, LLT& ll_T, LLS& ll_S) {
+  int S = ch.S();
+  arma::vec c1 = ch.coef(ch.bt, ch.lambda_T, 1.0);
+  arma::uvec nz = arma::find(c1 != 0.0);
+  arma::vec cz = c1.elem(nz);
+  arma::vec zT = ch.X_T.cols(nz) * cz, YT = ch.Y_T - ch.b0_T;
+  std::vector<arma::vec> zS(S), YS(S);
+  for (int s = 0; s < S; ++s) {
+    zS[s] = ch.X_s[s].cols(nz) * cz;
+    arma::vec cs = ch.coef(ch.bs.col(s), ch.lambda_s(s), std::abs(ch.xi_s(s)));
+    arma::uvec nzs = arma::find(cs != 0.0);
+    YS[s] = ch.Y_s[s] - ch.b0_s(s) - ch.X_s[s].cols(nzs) * cs.elem(nzs);
   }
-
-  double u = R::runif(0, 1);
-  double log_y_thresh = current_ll + log(u);
-
-  double theta = R::runif(0, 2 * M_PI);
-  double theta_min = theta - 2 * M_PI;
-  double theta_max = theta;
-
-  double xi_prop = xi_t_curr;
-  vec resid_T_prop;
-  std::vector<vec> resid_S_prop(S);
-
-  int iter = 0;
-  while(true) {
-    xi_prop = xi_t_curr * cos(theta) + nu * sin(theta);
-    double tau_prop = std::abs(xi_prop);
-
-    double prop_ll = 0;
-
-    resid_T_prop = Y_T_scale - (Y_T_scale - resid_T) * (tau_prop / tau_curr);
-    prop_ll += ll_T(resid_T_prop);
-
-    for(int s=0; s<S; s++) {
-      resid_S_prop[s] = Y_s_scale_cpp[s] - (Y_s_scale_cpp[s] - resid_S[s]) * (tau_prop / tau_curr);
-      prop_ll += ll_S(s, resid_S_prop[s]);
-    }
-
-    if(prop_ll > log_y_thresh) {
-      resid_T.swap(resid_T_prop);
-      for (int s = 0; s < S; s++) resid_S[s].swap(resid_S_prop[s]);
-      break;
-    } else {
-      iter++;
-      if (iter >= 20) {
-        xi_prop = xi_t_curr; // keep the current value
-        break;
-      }
-      if(theta < 0) theta_min = theta;
-      else theta_max = theta;
-      theta = R::runif(theta_min, theta_max);
-    }
+  double xi = ch.xi;
+  ch.resid_T = YT - std::abs(xi) * zT;
+  double ll = ll_T(ch.resid_T);
+  for (int s = 0; s < S; ++s) {
+    ch.resid_S[s] = YS[s] - std::abs(xi) * zS[s];
+    ll += ll_S(s, ch.resid_S[s]);
   }
-
-  return xi_prop;
+  double nu = R::rnorm(0.0, sd_0);
+  double log_y = ll + std::log(R::runif(0.0, 1.0));
+  double theta = R::runif(0.0, 2.0 * M_PI), theta_min = theta - 2.0 * M_PI, theta_max = theta;
+  arma::vec rT;
+  std::vector<arma::vec> rS(S);
+  for (int iter = 0; iter < 20; ++iter) {
+    double xi_prop = xi * std::cos(theta) + nu * std::sin(theta), tau_prop = std::abs(xi_prop);
+    rT = YT - tau_prop * zT;
+    double ll_prop = ll_T(rT);
+    for (int s = 0; s < S; ++s) {
+      rS[s] = YS[s] - tau_prop * zS[s];
+      ll_prop += ll_S(s, rS[s]);
+    }
+    if (ll_prop > log_y) {
+      ch.resid_T.swap(rT);
+      for (int s = 0; s < S; ++s) ch.resid_S[s].swap(rS[s]);
+      return xi_prop;
+    }
+    if (theta < 0) theta_min = theta;
+    else theta_max = theta;
+    theta = R::runif(theta_min, theta_max);
+  }
+  return xi;
 }
 
-// Joint ESS update of the source slab-scale shadows xi_s (prior N(0, sd_0^2) each), at most 21 proposals.
-template <class LLS>
-arma::vec update_source_scales(const arma::vec& xi_s_curr, const double sd_0,
-                               const std::vector<arma::vec>& Y_s_scale_cpp, std::vector<arma::vec>& resid_S, LLS& ll_S) {
-  using namespace arma;
-  int S = xi_s_curr.n_elem;
-
-  vec nu = sd_0 * randn(S);
-
-  vec tau_curr = abs(xi_s_curr);
-  double current_ll = 0;
-
-  for(int s=0; s<S; s++) {
-    current_ll += ll_S(s, resid_S[s]);
+// Joint ESS update of the source slab-scale shadows xi_s (prior N(0, sd_0^2) each), at most 21
+// proposals, with residuals from the unit-scale bias predictions as in update_target_scale.
+template <class Chain, class LLS>
+arma::vec update_source_scales(Chain& ch, double sd_0, LLS& ll_S) {
+  int S = ch.S();
+  std::vector<arma::vec> zS(S), YS(S);
+  arma::vec xi = ch.xi_s;
+  double ll = 0.0;
+  arma::uvec nzT = arma::find(ch.beta_T != 0.0);
+  arma::vec bT = ch.beta_T.elem(nzT);
+  for (int s = 0; s < S; ++s) {
+    arma::vec c1 = ch.coef(ch.bs.col(s), ch.lambda_s(s), 1.0);
+    arma::uvec nz = arma::find(c1 != 0.0);
+    zS[s] = ch.X_s[s].cols(nz) * c1.elem(nz);
+    YS[s] = ch.Y_s[s] - ch.b0_s(s) - ch.X_s[s].cols(nzT) * bT;
+    ch.resid_S[s] = YS[s] - std::abs(xi(s)) * zS[s];
+    ll += ll_S(s, ch.resid_S[s]);
   }
-
-  double u = R::runif(0, 1);
-  double log_y_thresh = current_ll + log(u);
-
-  double theta = R::runif(0, 2 * M_PI);
-  double theta_min = theta - 2 * M_PI;
-  double theta_max = theta;
-
-  vec xi_prop = xi_s_curr;
-  std::vector<vec> resid_S_prop(S);
-
-  int iter = 0;
-  while(true) {
-    xi_prop = xi_s_curr * cos(theta) + nu * sin(theta);
-    vec tau_prop = abs(xi_prop);
-
-    double prop_ll = 0;
-    for(int s=0; s<S; s++) {
-      resid_S_prop[s] = Y_s_scale_cpp[s] - (Y_s_scale_cpp[s] - resid_S[s]) * (tau_prop(s) / tau_curr(s));
-      prop_ll += ll_S(s, resid_S_prop[s]);
+  arma::vec nu(S);
+  for (int s = 0; s < S; ++s) nu(s) = R::rnorm(0.0, sd_0);
+  double log_y = ll + std::log(R::runif(0.0, 1.0));
+  double theta = R::runif(0.0, 2.0 * M_PI), theta_min = theta - 2.0 * M_PI, theta_max = theta;
+  std::vector<arma::vec> rS(S);
+  for (int iter = 0; iter <= 20; ++iter) {
+    arma::vec xi_prop = xi * std::cos(theta) + nu * std::sin(theta);
+    double ll_prop = 0.0;
+    for (int s = 0; s < S; ++s) {
+      rS[s] = YS[s] - std::abs(xi_prop(s)) * zS[s];
+      ll_prop += ll_S(s, rS[s]);
     }
-
-    if(prop_ll > log_y_thresh) {
-      for (int s = 0; s < S; s++) resid_S[s].swap(resid_S_prop[s]);
-      break;
-    } else {
-      iter++;
-      if (iter > 20) {
-        xi_prop = xi_s_curr; // keep the current values
-        break;
-      }
-      if(theta < 0) theta_min = theta;
-      else theta_max = theta;
-      theta = R::runif(theta_min, theta_max);
+    if (ll_prop > log_y) {
+      for (int s = 0; s < S; ++s) ch.resid_S[s].swap(rS[s]);
+      return xi_prop;
     }
+    if (theta < 0) theta_min = theta;
+    else theta_max = theta;
+    theta = R::runif(theta_min, theta_max);
   }
+  return xi;
+}
 
-  return xi_prop;
+// Target-only slab-scale shadow xi (prior N(0, sd_0^2), at most 20 proposals before keeping the
+// current value), with residuals from the unit-scale prediction as in update_target_scale.
+template <class Chain, class LL>
+double update_to_scale(Chain& ch, double sd_0, LL& ll) {
+  int p = ch.p();
+  arma::vec c1 = get_beta(ch.b.subvec(0, p - 1), ch.b.subvec(p, 2 * p - 1), 1.0, ch.b(2 * p), ch.lambda, ch.slab);
+  arma::uvec nz = arma::find(c1 != 0.0);
+  arma::vec z = ch.X.cols(nz) * c1.elem(nz), Yb = ch.Y - ch.b0;
+  double xi = ch.xi;
+  ch.resid = Yb - ch.tau() * z;
+  double nu = R::rnorm(0.0, sd_0);
+  double log_y = ll(ch.resid) + std::log(R::runif(0.0, 1.0));
+  double theta = R::runif(0.0, 2.0 * M_PI), theta_min = theta - 2.0 * M_PI, theta_max = theta;
+  arma::vec r;
+  for (int iter = 0; iter < 20; ++iter) {
+    double xi_prop = xi * std::cos(theta) + nu * std::sin(theta);
+    r = Yb - std::abs(xi_prop) * z;
+    if (ll(r) > log_y) {
+      ch.resid.swap(r);
+      return xi_prop;
+    }
+    if (theta < 0) theta_min = theta;
+    else theta_max = theta;
+    theta = R::runif(theta_min, theta_max);
+  }
+  return xi;
 }
 
 // One study's intercept under its N(0, sd_prior^2) prior, at most 20 proposals; the residual shifts

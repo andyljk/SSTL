@@ -56,9 +56,7 @@
 #'   of ess_ext are then on by default, and 'AGESS' for grouped models. Plain
 #'   ESS is sampler = 'ESS' with ess_ext = FALSE. sampler = 'AGESS' with
 #'   ess_ext = TRUE (non-grouped models) adds the extended moves to the AGESS
-#'   sweep (see Details). Draws identical to SSTL
-#'   1.4.0 (ESS or AGESS, transfer models) also need sigma2_prior = c(0, 0) for
-#'   families with an outcome scale.
+#'   sweep (see Details).
 #' @param ... Additional sampler arguments:
 #'   \describe{
 #'     \item{S.max}{Maximum slice iterations per update (100 for target-only,
@@ -107,7 +105,9 @@
 #'   Shape and precision parameters are updated by log-scale
 #'   Metropolis-Hastings with proposal standard deviation 0.3. The negative-binomial shape has an
 #'   inverse-gamma prior with shape 0.4 and scale 0.3; gamma shape and beta
-#'   precision have Gamma(shape = 0.01, rate = 0.01) priors.
+#'   precision have Gamma(shape = 0.01, rate = 0.01) priors. The slab scales are
+#'   updated by ESS on their shadow variables, in every model and with every
+#'   sampler, with each residual evaluated from the unit-scale prediction.
 #'
 #'   The extended ESS sampler (ess_ext) keeps the ESS sweep and adds moves that
 #'   each leave the same posterior invariant: direct N(0, 1) draws of inactive
@@ -154,8 +154,7 @@
 #'   thresholds fixed; the interweaving updates the active weight sizes, the
 #'   inactive weights, the slab scales and the thresholds; GHF runs on an
 #'   auxiliary hard selector whose thresholds are decoded into the physical
-#'   thresholds and gates; and the slab-scale updates of the ESS sweep evaluate
-#'   residuals from unit-scale predictions.
+#'   thresholds and gates.
 #'
 #'   Outcome scales are estimated with the inverse-gamma prior sigma2_prior
 #'   (default IG(0.1, 0.1)) unless fix_sigma = TRUE (transfer models, main MCMC only; EB always
@@ -188,6 +187,31 @@
 #'   predictors. With EB = TRUE, EB uses weights from its starting state and the
 #'   main MCMC uses weights recomputed from EB's final state and thresholds;
 #'   without EB, start from a pilot state or pass weights built from one.
+#'
+#'   pilot = n (0, off, by default; TRUE means n = N / 5, rounded down) trains
+#'   the weights on a pilot run first
+#'   (V8 of the pilot-directed allocation). The pilot runs n iterations with
+#'   the weights above, after EB when EB = TRUE. Its draws after pilot_burn
+#'   (default n / 4) give each predictor's target inclusion frequency p_i with
+#'   variance v_i = p_i (1 - p_i), the covariance c_ij of the two target
+#'   inclusions of each pair, and the inclusion variance v_ki in each source k.
+#'   Write F(s) = 0.2 / m + 0.8 s / sum(s) for scores s on the m blocks of one
+#'   kind (uniform when every score is zero), and w for the weights the main
+#'   chain would otherwise use at its starting state, normalized. Transfer
+#'   models then use single weights w / 2 + F(v_i) / 4 + F((sum_k v_ki)^2) / 4,
+#'   pair weights w / 2 + F(v_i + v_j + 2 |c_ij|) / 4 +
+#'   F((sum_k (v_ki + v_kj))^2) / 4, source-pair weights F(U_k) / 2 +
+#'   F(U_k^2) / 2 with U_k = v_ki + v_kj, twice factor_reps and
+#'   source_pair_reps = 2 (unless factor_reps or source_pair_reps is given).
+#'   Target-only models use 2 w / 3 + F(.) / 3 with the target scores and 1.5
+#'   times factor_reps. Quad weights stay as above; exchanges use the new pair
+#'   weights. The main chain starts from the pilot's last state at the pilot's
+#'   thresholds and runs without EB (the pilot's EB result is returned in EB).
+#'   The pilot's draws are not part of the output. The weights depend on the
+#'   pilot only and stay fixed, so every main-chain move keeps the posterior
+#'   invariant. The pilot keeps all its latent draws in memory ((2p + 1)
+#'   values per study and iteration).
+#'
 #'   outer_ess = FALSE (only with EB = FALSE, intercept = FALSE and fixed
 #'   scales) skips the ESS sweep and the intercept and scale updates, for
 #'   testing the added moves alone. Counts of
@@ -196,7 +220,11 @@
 #'   intervals), and pip (posterior probabilities of nonzero target coefficients).
 #'   Summaries exclude burn iterations. All sampler output is retained, including
 #'   MC_beta and optional debug output. Additional fields are lambda
-#'   (target/source thresholds), EB (the EB result or NULL), and burn.
+#'   (target/source thresholds), EB (the EB result or NULL), and burn. With
+#'   ess_ext$pilot > 0, pilot holds the pilot's length, burn-in, run time
+#'   (seconds) and thresholds, its target inclusion frequencies (pip) and source
+#'   inclusion frequencies (source_inclusion, one column per source), and the
+#'   weights and move counts of the main chain.
 #' @export
 SSTL <- function(X, Y, X_s=list(), Y_s=list(), group_map=NULL,
                  family="Gaussian", EB=FALSE, N=5000, burn=floor(N / 2),
@@ -383,6 +411,7 @@ SSTL <- function(X, Y, X_s=list(), Y_s=list(), group_map=NULL,
   if (is.null(ext)) ext <- sampler == "ESS" && !grouped && p >= 2
   if (isTRUE(ext)) ext <- list()
   if (isFALSE(ext)) ext <- NULL
+  pilot <- NULL
   if (!is.null(ext)) {
     if (!is.list(ext) || (length(ext) && (is.null(names(ext)) || any(names(ext) == "")))) {
       stop("ess_ext must be TRUE, FALSE or a named list.")
@@ -402,14 +431,16 @@ SSTL <- function(X, Y, X_s=list(), Y_s=list(), group_map=NULL,
                      ghf_prob = 0.1, t_weight = 0.2, working_sd = if (relu) 2 else 3,
                      irls_iter = 3, mask_correction = TRUE, outer_ess = TRUE,
                      single_weights = NULL, pairs = NULL, pair_weights = NULL, quads = NULL, quad_weights = NULL,
-                     source_pair_weights = NULL)
+                     source_pair_weights = NULL, pilot = 0, pilot_burn = NULL)
     bad <- setdiff(names(ext), names(defaults))
     if (length(bad)) stop("Unknown ess_ext setting(s): ", paste(bad, collapse = ", "), ".")
     ext <- utils::modifyList(defaults, ext)
     for (nm in c("direct_inactive", "asis", "mask_correction", "outer_ess")) {
       if (!is.logical(ext[[nm]]) || length(ext[[nm]]) != 1 || is.na(ext[[nm]])) stop("ess_ext$", nm, " must be TRUE or FALSE.")
     }
-    for (nm in c("factor_reps", "source_pair_reps", "exchange_reps", "irls_iter")) {
+    if (isTRUE(ext$pilot)) ext$pilot <- floor(N / 5)
+    if (isFALSE(ext$pilot)) ext$pilot <- 0
+    for (nm in c("factor_reps", "source_pair_reps", "exchange_reps", "irls_iter", "pilot")) {
       if (length(ext[[nm]]) != 1 || !is.finite(ext[[nm]]) || ext[[nm]] < 0 || ext[[nm]] != floor(ext[[nm]])) {
         stop("ess_ext$", nm, " must be a nonnegative integer.")
       }
@@ -425,6 +456,13 @@ SSTL <- function(X, Y, X_s=list(), Y_s=list(), group_map=NULL,
     }
     if (length(ext$working_sd) != 1 || !is.finite(ext$working_sd) || ext$working_sd <= 0) stop("ess_ext$working_sd must be positive.")
     if (ext$irls_iter < 1) stop("ess_ext$irls_iter must be at least 1.")
+    if (ext$pilot > 0) {
+      if (is.null(ext$pilot_burn)) ext$pilot_burn <- floor(ext$pilot / 4)
+      if (length(ext$pilot_burn) != 1 || !is.finite(ext$pilot_burn) || ext$pilot_burn < 0 ||
+          ext$pilot_burn != floor(ext$pilot_burn) || ext$pilot_burn >= ext$pilot) {
+        stop("ess_ext$pilot_burn must be a nonnegative integer smaller than ess_ext$pilot.")
+      }
+    }
     if (!ext$outer_ess && (EB || intercept || !(no_scale || mcmc$fix_sigma))) {
       stop("ess_ext$outer_ess = FALSE requires EB = FALSE, intercept = FALSE and fixed outcome scales ",
            "('Logistic' or 'Poisson', or fix_sigma = TRUE in transfer models).")
@@ -432,7 +470,7 @@ SSTL <- function(X, Y, X_s=list(), Y_s=list(), group_map=NULL,
 
     # Fixed block selectors: correlation-graph neighbours, 20% uniform and 80% on blocks
     # touching the union of the supports of a starting state
-    focus <- function(touch) 0.2 / length(touch) + 0.8 * if (any(touch)) touch / sum(touch) else rep(1 / length(touch), length(touch))
+    focus <- function(touch) 0.2 / length(touch) + 0.8 * if (sum(touch) > 0) touch / sum(touch) else rep(1 / length(touch), length(touch))
     Z <- scale(do.call(rbind, c(list(X), X_s)))
     R_xx <- crossprod(Z) / (nrow(Z) - 1)
     R_xx[is.na(R_xx)] <- 0 # a constant predictor counts as uncorrelated with every other one
@@ -462,8 +500,8 @@ SSTL <- function(X, Y, X_s=list(), Y_s=list(), group_map=NULL,
     touch <- function(blocks, u) rowSums(matrix(u[blocks], nrow = nrow(blocks))) > 0
     # Cumulative block weights from the supports of state B0 (latent vectors of the target and
     # each source, one per column) under thresholds lam. Used for the starting state and, with
-    # EB, again for EB's final state before the main MCMC.
-    ext_weights <- function(B0, lam) {
+    # EB, again for EB's final state before the main MCMC. raw = TRUE returns the weights themselves.
+    ext_weights <- function(B0, lam, raw = FALSE) {
       thr <- qnorm(pnorm(B0[2 * p + 1, ], log.p = TRUE) / lam, log.p = TRUE)
       active <- sweep(B0[p + seq_len(p), , drop = FALSE], 2, thr, ">")
       U <- rowSums(active) > 0
@@ -493,8 +531,77 @@ SSTL <- function(X, Y, X_s=list(), Y_s=list(), group_map=NULL,
         stop("ess_ext weights need nonnegative finite values with positive totals: single_weights of length p, ",
              "pair_weights and source_pair_weights (one column per source) with one row per pair, quad_weights per quad.")
       }
+      if (raw) return(list(single = w$single, pair = w$pair, source_pair = spw))
       list(single_cw = cumsum(w$single), pair_cw = cumsum(w$pair), quad_cw = cumsum(w$quad),
            source_pair_cw = if (S > 0) matrix(apply(spw, 2, cumsum), nrow = nrow(pairs)) else matrix(0, nrow(pairs), 0))
+    }
+    # Pilot-trained weights (ess_ext$pilot > 0; SSTL_efficient_ESS.pdf, Section 5.4, V8): a pilot run with the
+    # weights above (after EB when EB = TRUE), whose inclusion frequencies after pilot_burn set the main chain's
+    # weights. The main chain starts from the pilot's last state at the pilot's thresholds, without EB.
+    if (ext$pilot > 0) {
+      ue <- opts$ess_ext
+      ue$pilot <- NULL
+      ue$pilot_burn <- NULL
+      if (verbose == 1) cat("Pilot run of ", ext$pilot, " iterations for the block weights\n", sep = "")
+      t0 <- proc.time()[["elapsed"]]
+      pf <- do.call(SSTL, c(list(X = X, Y = Y, X_s = X_s, Y_s = Y_s, family = family, EB = EB, N = ext$pilot,
+                                 burn = ext$pilot_burn, lambda = lambda, lambda_s = lambda_s, C = if (aft) C,
+                                 C_s = if (aft) C_s, log = FALSE, intercept = intercept, slab = slab, df = df,
+                                 quantile_level = quantile_level, EB_control = EB_control, verbose = verbose,
+                                 sampler = sampler, debug = TRUE, ess_ext = ue),
+                            init, opts[setdiff(names(opts), c("ess_ext", "debug", names(init)))]))
+      pilot_time <- proc.time()[["elapsed"]] - t0
+      keep <- seq.int(ext$pilot_burn + 1, ext$pilot)
+      lam_p <- unname(pf$lambda)
+      last <- ext$pilot
+      # target inclusion frequencies, their variances and the inclusion covariance of each pair
+      It <- pf$MC_beta[keep, , drop = FALSE] != 0
+      pT <- colMeans(It)
+      vT <- pT * (1 - pT)
+      cT <- colMeans(It[, pairs[, 1], drop = FALSE] & It[, pairs[, 2], drop = FALSE]) - pT[pairs[, 1]] * pT[pairs[, 2]]
+      if (transfer) {
+        # source inclusion frequencies: gate above the threshold decoded from the last latent coordinate
+        pS <- vapply(seq_len(S), function(s) {
+          B <- matrix(pf$mc_bs[, s, keep], nrow = 2 * p + 1)
+          thr <- qnorm(pnorm(B[2 * p + 1, ], log.p = TRUE) / lam_p[s + 1], log.p = TRUE)
+          rowMeans(B[p + seq_len(p), , drop = FALSE] > rep(thr, each = p))
+        }, numeric(p))
+        vS <- matrix(pS * (1 - pS), nrow = p)
+        init <- draw_init_tl(list(bt.c = pf$mc_bt[last, ], bs.c = pf$mc_bs[, , last], xi = pf$mc_tau_T[last],
+                                  xi_s = pf$mc_tau_S[last, ], sig_T = pf$mc_sig_T[last], sig_s = pf$mc_sig_s[, last],
+                                  b0_T = if (intercept) pf$mc_b0_T[last] else init$b0_T,
+                                  b0_s = if (intercept) pf$mc_b0_S[last, ] else init$b0_s))
+      } else {
+        init <- draw_init_to(list(b.c = pf$mc_b[last, ], xi = pf$mc_tau[last], sd_y = pf$mc_sigma[last],
+                                  b0 = if (intercept) pf$mc_b0[last] else init$b0))
+      }
+      EB <- FALSE
+      eb <- NULL
+      lambda <- lam_p[1]
+      lambda_s <- lam_p[-1]
+      st0 <- init
+      # V8 mixtures with the weights the main chain would otherwise use at its starting state
+      wd <- ext_weights(if (transfer) cbind(st0$bt.c, st0$bs.c) else cbind(st0$b.c), c(lambda, lambda_s), raw = TRUE)
+      uT <- vT[pairs[, 1]] + vT[pairs[, 2]] + 2 * abs(cT)
+      if (transfer) {
+        hS <- rowSums(vS)
+        ext$single_weights <- 0.5 * wd$single / sum(wd$single) + 0.25 * focus(vT) + 0.25 * focus(hS^2)
+        ext$pair_weights <- 0.5 * wd$pair / sum(wd$pair) + 0.25 * focus(uT) + 0.25 * focus((hS[pairs[, 1]] + hS[pairs[, 2]])^2)
+        ext$source_pair_weights <- vapply(seq_len(S), function(s) {
+          U <- vS[pairs[, 1], s] + vS[pairs[, 2], s]
+          0.5 * focus(U) + 0.5 * focus(U^2)
+        }, numeric(nrow(pairs)))
+        if (!"factor_reps" %in% names(ue)) ext$factor_reps <- 2 * ext$factor_reps
+        if (!"source_pair_reps" %in% names(ue)) ext$source_pair_reps <- 2
+      } else {
+        ext$single_weights <- 2 / 3 * wd$single / sum(wd$single) + 1 / 3 * focus(vT)
+        ext$pair_weights <- 2 / 3 * wd$pair / sum(wd$pair) + 1 / 3 * focus(uT)
+        if (!"factor_reps" %in% names(ue)) ext$factor_reps <- round(1.5 * ext$factor_reps)
+      }
+      pilot <- list(N = ext$pilot, burn = ext$pilot_burn, time = pilot_time, lambda = pf$lambda, EB = pf$EB,
+                    pip = pT, source_inclusion = if (transfer) pS, single_weights = ext$single_weights,
+                    pair_weights = ext$pair_weights, source_pair_weights = ext$source_pair_weights,
+                    factor_reps = ext$factor_reps, source_pair_reps = ext$source_pair_reps)
     }
     pair_sign <- sign(R_xx[pairs])
     mcmc$ext <- c(ext[c("direct_inactive", "factor_reps", "pair_prob", "quad_prob", "source_pair_reps",
@@ -524,6 +631,11 @@ SSTL <- function(X, Y, X_s=list(), Y_s=list(), group_map=NULL,
   out$lambda <- lam
   out["EB"] <- list(eb_fit)
   out$burn <- burn
+  if (!is.null(pilot)) {
+    out["EB"] <- list(pilot$EB)
+    pilot$EB <- NULL
+    out$pilot <- pilot
+  }
   beta_draws <- out$MC_beta[seq.int(burn + 1, N), , drop=FALSE]
   colnames(beta_draws) <- if (is.null(colnames(X))) paste0("X", seq_len(p)) else colnames(X)
   c(list(post_mean=colMeans(beta_draws),

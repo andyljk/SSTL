@@ -10,10 +10,8 @@
 //     population at once (exchange; also used with hard gates);
 //   * interweaving at fixed coefficients: radii |w| of active coordinates, inactive weights,
 //     the slab scale and the threshold (interweave_relu);
-//   * with probability ghf_prob, the GHF selector adapted to ReLU gates (ghf_relu);
-// and the slab-scale updates of the outer sweep evaluate residuals from unit-scale
-// predictions instead of rescaling the cached residuals (scale_target_stable,
-// scale_sources_stable). Every move leaves the SSTL posterior invariant.
+//   * with probability ghf_prob, the GHF selector adapted to ReLU gates (ghf_relu).
+// Every move leaves the SSTL posterior invariant.
 #include "sstl_ext.h"
 
 namespace sstl {
@@ -547,126 +545,6 @@ inline void ghf_relu(const Model& M, Settings& E, std::vector<Study>& st) {
     *st[j].xi = R::rnorm(0.0, st[j].s_tau);
     gate_refresh(st[j].b, std::vector<char>(p, 0), p, st[j].lambda);
   }
-}
-
-// The legacy ESS update of the target slab-scale shadow xi (prior N(0, sd_0^2), at most 20
-// proposals before keeping the current value), with every residual evaluated as
-// Y_adj - tau' z from the unit-scale prediction z instead of Y_adj - (Y_adj - r) tau' / tau,
-// which amplifies any rounding in the cached residual r by tau' / tau.
-template <class Chain, class LLT, class LLS>
-double scale_target_stable(Chain& ch, double sd_0, LLT& ll_T, LLS& ll_S) {
-  int S = ch.S();
-  arma::vec c1 = ch.coef(ch.bt, ch.lambda_T, 1.0);
-  arma::uvec nz = arma::find(c1 != 0.0);
-  arma::vec cz = c1.elem(nz);
-  arma::vec zT = ch.X_T.cols(nz) * cz, YT = ch.Y_T - ch.b0_T;
-  std::vector<arma::vec> zS(S), YS(S);
-  for (int s = 0; s < S; ++s) {
-    zS[s] = ch.X_s[s].cols(nz) * cz;
-    arma::vec cs = ch.coef(ch.bs.col(s), ch.lambda_s(s), std::abs(ch.xi_s(s)));
-    arma::uvec nzs = arma::find(cs != 0.0);
-    YS[s] = ch.Y_s[s] - ch.b0_s(s) - ch.X_s[s].cols(nzs) * cs.elem(nzs);
-  }
-  double xi = ch.xi;
-  ch.resid_T = YT - std::abs(xi) * zT;
-  double ll = ll_T(ch.resid_T);
-  for (int s = 0; s < S; ++s) {
-    ch.resid_S[s] = YS[s] - std::abs(xi) * zS[s];
-    ll += ll_S(s, ch.resid_S[s]);
-  }
-  double nu = R::rnorm(0.0, sd_0);
-  double log_y = ll + std::log(R::runif(0.0, 1.0));
-  double theta = R::runif(0.0, 2.0 * M_PI), theta_min = theta - 2.0 * M_PI, theta_max = theta;
-  arma::vec rT;
-  std::vector<arma::vec> rS(S);
-  for (int iter = 0; iter < 20; ++iter) {
-    double xi_prop = xi * std::cos(theta) + nu * std::sin(theta), tau_prop = std::abs(xi_prop);
-    rT = YT - tau_prop * zT;
-    double ll_prop = ll_T(rT);
-    for (int s = 0; s < S; ++s) {
-      rS[s] = YS[s] - tau_prop * zS[s];
-      ll_prop += ll_S(s, rS[s]);
-    }
-    if (ll_prop > log_y) {
-      ch.resid_T.swap(rT);
-      for (int s = 0; s < S; ++s) ch.resid_S[s].swap(rS[s]);
-      return xi_prop;
-    }
-    if (theta < 0) theta_min = theta;
-    else theta_max = theta;
-    theta = R::runif(theta_min, theta_max);
-  }
-  return xi;
-}
-
-// The legacy joint ESS update of the source slab-scale shadows xi_s (prior N(0, sd_0^2) each, at
-// most 21 proposals), with residuals from unit-scale bias predictions as in scale_target_stable.
-template <class Chain, class LLS>
-arma::vec scale_sources_stable(Chain& ch, double sd_0, LLS& ll_S) {
-  int S = ch.S();
-  std::vector<arma::vec> zS(S), YS(S);
-  arma::vec xi = ch.xi_s;
-  double ll = 0.0;
-  arma::uvec nzT = arma::find(ch.beta_T != 0.0);
-  arma::vec bT = ch.beta_T.elem(nzT);
-  for (int s = 0; s < S; ++s) {
-    arma::vec c1 = ch.coef(ch.bs.col(s), ch.lambda_s(s), 1.0);
-    arma::uvec nz = arma::find(c1 != 0.0);
-    zS[s] = ch.X_s[s].cols(nz) * c1.elem(nz);
-    YS[s] = ch.Y_s[s] - ch.b0_s(s) - ch.X_s[s].cols(nzT) * bT;
-    ch.resid_S[s] = YS[s] - std::abs(xi(s)) * zS[s];
-    ll += ll_S(s, ch.resid_S[s]);
-  }
-  arma::vec nu(S);
-  for (int s = 0; s < S; ++s) nu(s) = R::rnorm(0.0, sd_0);
-  double log_y = ll + std::log(R::runif(0.0, 1.0));
-  double theta = R::runif(0.0, 2.0 * M_PI), theta_min = theta - 2.0 * M_PI, theta_max = theta;
-  std::vector<arma::vec> rS(S);
-  for (int iter = 0; iter <= 20; ++iter) {
-    arma::vec xi_prop = xi * std::cos(theta) + nu * std::sin(theta);
-    double ll_prop = 0.0;
-    for (int s = 0; s < S; ++s) {
-      rS[s] = YS[s] - std::abs(xi_prop(s)) * zS[s];
-      ll_prop += ll_S(s, rS[s]);
-    }
-    if (ll_prop > log_y) {
-      for (int s = 0; s < S; ++s) ch.resid_S[s].swap(rS[s]);
-      return xi_prop;
-    }
-    if (theta < 0) theta_min = theta;
-    else theta_max = theta;
-    theta = R::runif(theta_min, theta_max);
-  }
-  return xi;
-}
-
-// The ESS update of the target-only slab-scale shadow xi (prior N(0, sd_0^2), at most 20 proposals
-// before keeping the current value, as in update_scale_general / update_scale_aft), with residuals
-// evaluated from the unit-scale prediction as in scale_target_stable. tau = |xi|.
-template <class Chain, class LL>
-double scale_to_stable(Chain& ch, double sd_0, LL& ll) {
-  int p = ch.p();
-  arma::vec c1 = get_beta(ch.b.subvec(0, p - 1), ch.b.subvec(p, 2 * p - 1), 1.0, ch.b(2 * p), ch.lambda, ch.slab);
-  arma::uvec nz = arma::find(c1 != 0.0);
-  arma::vec z = ch.X.cols(nz) * c1.elem(nz), Yb = ch.Y - ch.b0;
-  double xi = ch.xi;
-  ch.resid = Yb - ch.tau() * z;
-  double nu = R::rnorm(0.0, sd_0);
-  double log_y = ll(ch.resid) + std::log(R::runif(0.0, 1.0));
-  double theta = R::runif(0.0, 2.0 * M_PI), theta_min = theta - 2.0 * M_PI, theta_max = theta;
-  arma::vec r;
-  for (int iter = 0; iter < 20; ++iter) {
-    double xi_prop = xi * std::cos(theta) + nu * std::sin(theta);
-    r = Yb - std::abs(xi_prop) * z;
-    if (ll(r) > log_y) {
-      ch.resid.swap(r);
-      return xi_prop;
-    }
-    if (theta < 0) theta_min = theta;
-    else theta_max = theta;
-    theta = R::runif(theta_min, theta_max);
-  }
-  return xi;
 }
 
 } // namespace ext
