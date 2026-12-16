@@ -9,3 +9,17 @@ src/*.dll
 # Package build artifacts
 *.tar.gz
 *.Rcheck/
+
+# Replication inputs, outputs and session files
+/replication/**/Prepared_Data/
+/replication/**/results/
+/replication/**/*.tsv
+/replication/**/*.csv
+/replication/**/*.rds
+/replication/**/*.RData
+/replication/**/*.pdf
+/replication/**/.Rhistory
+/replication/**/.DS_Store
+/replication/**/__pycache__/
+/replication/Simulations/common/competing_methods/CONCERT/src/
+/replication/Simulations/common/competing_methods/TransLasso/src/

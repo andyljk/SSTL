@@ -12,6 +12,10 @@ remotes::install_github("andyljk/SSTL", upgrade = "never")
 ```
 
 
+## Reproducibility
+
+The [replication guide](https://github.com/andyljk/SSTL/tree/main/replication) contains the simulation scripts and the ovarian cancer and TCGA analyses for *Robust Transfer Learning in Likelihood Agnostic Bayesian Regression Models*. It includes a single-replicate example using SSTL 1.6.1.
+
 ## 1. Target-only regression
 
 Simulate a Gaussian outcome with 200 predictors, four nonzero coefficients, and 80 target observations.
