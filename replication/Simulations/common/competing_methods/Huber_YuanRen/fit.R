@@ -1,6 +1,5 @@
 # Transfer learning for high-dimensional robust regression of Yuan & Ren (arXiv:2406.17567v1, 2024):
-# elastic-net penalized Huber regression fitted with hqreg (SNCD), the method the paper uses.
-# No code is released; implemented from the arXiv text.
+# elastic-net penalized Huber regression fitted with hqreg (SNCD).
 #   Algorithm 1 (two-step transfer): fusion fit w on target + kept sources, then a debiasing fit delta
 #     on the target alone with w as offset (done by fitting the target residuals y - z'w, which gives
 #     the same Huber loss); beta = w + delta.
@@ -9,9 +8,7 @@
 #     3 folds, keep source k if Q_k <= (1 + eps0) Q_0.
 # Tuning: lambda by 5-fold CV (paper) with cv.hqreg; coefficients at cv.hqreg's default lambda.1se;
 # Huber threshold gamma = hqreg default IQR(y)/10 of each fit's response; alpha = 1 by default (paper
-# reports alpha = 1 and 0.5). Not given in the paper: eps0 (0.01 here) and the gamma of the validation
-# loss (IQR(target y)/10 here). Intercept fitted, unpenalized (hqreg). Point estimate, no intervals;
-# selection = round(beta, 3) != 0.
+# reports alpha = 1 and 0.5). Intercept fitted, unpenalized (hqreg). Point estimate, no intervals;
 # Stop if the fit at the selected lambda reaches the iteration limit.
 library(hqreg)
 
