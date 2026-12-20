@@ -1,14 +1,12 @@
 // Fast BLAST sampler: C++ (RcppArmadillo) version of BLASTreg::blast_select at
-// github.com/TelescaLab/BLASTreg commit a2b4fb9. Compiled by blast_fast.R with Rcpp::sourceCpp
-// and -ffp-contract=off; see that file for what changed and why.
+// github.com/TelescaLab/BLASTreg. Compiled by blast_fast.R with Rcpp::sourceCpp
+// and -ffp-contract=off.
 //
-// The horseshoe Gibbs step repeats the original R code operation by operation, with the same
+// The horseshoe Gibbs step repeats the original R code, with the same
 // BLAS/LAPACK calls R makes (dgemv, dgemm, dsyrk, dgesv, dpotrf) and the local scales drawn by
-// Mhorseshoe's own compiled rejection_sampler, so its draws are bit-identical to the original's.
-// This matters: the chain amplifies rounding differences (about 2x per step), so any other
-// algebra here gives a different sample path after a few dozen iterations.
+// Mhorseshoe's own compiled rejection_sampler, so its draws are numerically identical to the original source code.
 // The gamma update's log marginal likelihood only sets a Bernoulli probability, so there the
-// algebra is rearranged for speed; it differs from the original by rounding only.
+// algebra is rearranged for speed.
 #include <RcppArmadillo.h>
 // [[Rcpp::depends(RcppArmadillo)]]
 using namespace Rcpp;
